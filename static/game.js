@@ -33,7 +33,9 @@ function resize() {
   // Zoom out on narrow screens so ~700 world px stay visible: character,
   // snowman and aim target remain reachable. Desktop/large: VIEW = 1.
   // (Portrait phones get a rotate prompt overlay instead of gameplay.)
-  VIEW = Math.max(0.52, Math.min(1, iw / 700));
+  // Landscape phones: a touch more zoomed out (~800 world px visible)
+  VIEW = SHORT ? Math.max(0.48, Math.min(0.94, iw / 800))
+               : Math.max(0.52, Math.min(1, iw / 700));
   W = iw / VIEW; H = ih / VIEW;
   canvas.width = Math.round(iw * DPR); canvas.height = Math.round(ih * DPR);
   ctx = mainCtx;
