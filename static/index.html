@@ -146,6 +146,18 @@
     #btnBack { padding: .3rem 1rem; font-size: .95rem; }
     #setupError { margin-top: .2rem; height: 1rem; font-size: .75rem; }
   }
+
+  /* ALL windows fit one landscape-phone screen — no scrolling anywhere */
+  @media (orientation: landscape) and (max-height: 600px) {
+    #menuSetup .panel { zoom: .70; }
+    #menuHome .panel { zoom: .90; }
+    #menuHelp { padding: .4rem; overflow: hidden; }
+    #menuHelp .panel { zoom: .76; max-height: 126dvh; overflow: hidden; }
+    .mini-panel { top: .4rem !important; }
+    .mini-panel .panel { zoom: .80; max-height: 118dvh; overflow: hidden; }
+    #chatPanel { bottom: .4rem; }
+    #chatPanel .panel { zoom: .88; }
+  }
 </style>
 </head>
 <body class="bg-slate-900 overflow-hidden">
@@ -323,6 +335,6 @@
   </div>
 </div>
 
-<script src="/static/game.js"></script>
+<script src="/static/game.js?v=20261226c"></script>
 </body>
 </html>
