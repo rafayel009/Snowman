@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 BASE = Path(__file__).resolve().parent.parent
@@ -196,6 +196,14 @@ async def weather_loop():
 async def startup():
     asyncio.create_task(weather_loop())
     asyncio.create_task(room_tick_loop())
+
+
+@app.get("/og-preview.png")
+async def og_preview():
+    import base64 as _b64
+    from .og_image import OG_B64
+    return Response(_b64.b64decode(OG_B64), media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/health")
