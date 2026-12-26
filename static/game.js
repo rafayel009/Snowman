@@ -406,6 +406,9 @@ function applyRemoteEntity(e, idx) {
   const find = (arr, kind) => idx ? idx[kind].get(e.id) : arr.find(x => x.id === e.id);
   if (e.kind === 'ball') {
     const b = find(balls, 'ball');
+    // Server snapshot echoes my own ball back stale — overwriting with it
+    // made thrown balls jump back toward me. My balls are locally owned.
+    if (b && b.owner === 'me') return;
     if (b) Object.assign(b, e);
     else { const nb = { squash: 0, restT: 0, ...e }; balls.push(nb);
            if (idx) idx.ball.set(e.id, nb); }
