@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#1d8fe0"/>
+  <circle cx="14" cy="12" r="2.4" fill="#ffffff" opacity="0.9"/>
+  <circle cx="50" cy="9" r="2" fill="#ffffff" opacity="0.8"/>
+  <circle cx="55" cy="24" r="2.4" fill="#ffffff" opacity="0.9"/>
+  <circle cx="9" cy="30" r="2" fill="#ffffff" opacity="0.8"/>
+  <!-- body -->
+  <ellipse cx="32" cy="50" rx="15" ry="12" fill="#ffffff"/>
+  <!-- head -->
+  <circle cx="32" cy="30" r="11" fill="#ffffff"/>
+  <!-- top hat -->
+  <rect x="24" y="8" width="16" height="13" rx="2" fill="#26324a"/>
+  <rect x="24" y="17" width="16" height="4" fill="#e63b2e"/>
+  <ellipse cx="32" cy="22" rx="13" ry="3" fill="#26324a"/>
+  <!-- face -->
+  <circle cx="28" cy="29" r="1.8" fill="#26324a"/>
+  <circle cx="36" cy="29" r="1.8" fill="#26324a"/>
+  <path d="M32 32 L42 34.5 L32 36 Z" fill="#f97316"/>
+  <!-- scarf -->
+  <rect x="22" y="39" width="20" height="5" rx="2.5" fill="#e63b2e"/>
+  <rect x="37" y="42" width="5" height="10" rx="2" fill="#e63b2e"/>
+  <!-- buttons -->
+  <circle cx="32" cy="50" r="2" fill="#26324a"/>
+  <circle cx="32" cy="56" r="2" fill="#26324a"/>
+</svg>

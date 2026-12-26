@@ -72,12 +72,13 @@ def get_or_create_strangers_valley() -> Room:
 
 
 async def broadcast(room: Room, message: dict, exclude: str | None = None):
+    payload = json.dumps(message)  # serialize once for all recipients
     dead = []
     for pid, ws in list(room.sockets.items()):
         if pid == exclude:
             continue
         try:
-            await ws.send_text(json.dumps(message))
+            await ws.send_text(payload)
         except Exception:
             dead.append(pid)
     for pid in dead:
@@ -189,10 +190,13 @@ async def ws_endpoint(ws: WebSocket):
 
             if mtype == "player":
                 state = msg.get("state") or {}
-                player.update({k: state[k] for k in
-                               ("x", "pose", "facing", "carryR", "handLift", "react", "bubble")
-                               if k in state})
-                await broadcast(room, {"type": "player", "player": player},
+                delta = {k: state[k] for k in
+                         ("x", "pose", "facing", "carryR", "handLift", "react", "bubble")
+                         if k in state}
+                player.update(delta)
+                # partial state only (no name/avatar re-sent 10x/sec)
+                await broadcast(room, {"type": "player",
+                                       "player": {"id": player_id, **delta}},
                                 exclude=player_id)
             elif mtype == "entity":
                 entity = msg.get("entity") or {}
@@ -201,6 +205,18 @@ async def ws_endpoint(ws: WebSocket):
                     entity["owner"] = player_id
                     room.entities[eid] = entity
                     await broadcast(room, {"type": "entity", "entity": entity},
+                                    exclude=player_id)
+            elif mtype == "entities":
+                # batched ball sync: one message for all moving balls
+                batch = []
+                for entity in msg.get("entities") or []:
+                    eid = entity.get("id")
+                    if eid:
+                        entity["owner"] = player_id
+                        room.entities[eid] = entity
+                        batch.append(entity)
+                if batch:
+                    await broadcast(room, {"type": "entities", "entities": batch},
                                     exclude=player_id)
             elif mtype == "entity_del":
                 eid = msg.get("id")

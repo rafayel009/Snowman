@@ -1,25 +1,56 @@
 'use strict';
 /* Snowy Day — canvas game engine (solo + multiplayer via WebSocket) */
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
+let ctx = canvas.getContext('2d');   // swapped briefly when pre-rendering sprites
+const mainCtx = ctx;
 let W = 0, H = 0, DPR = 1, VIEW = 1, PORTRAIT = false, SHORT = false;
+/* Adaptive quality: level 0 = full, 1 = balanced, 2 = light. FPS is
+   measured in the main loop; if frames run long we step down (lower DPR
+   cap, fewer flakes/sparkles), and step back up when there is headroom. */
+const QUALITY = { level: 0, dprCap: 1.75, flakeScale: 1, sparkles: 90,
+                  auroraBands: 3, chunkCap: 160, ema: 16, coolT: 0, goodT: 0 };
+const QUALITY_LEVELS = [
+  { dprCap: 1.75, flakeScale: 1,    sparkles: 90, auroraBands: 3, chunkCap: 160 },
+  { dprCap: 1.5,  flakeScale: 0.65, sparkles: 45, auroraBands: 2, chunkCap: 120 },
+  { dprCap: 1.25, flakeScale: 0.4,  sparkles: 0,  auroraBands: 1, chunkCap: 80 },
+];
+let sceneryDirty = true;   // pre-rendered layers/sprites need a rebuild
+function applyQuality(level) {
+  level = Math.max(0, Math.min(2, level));
+  if (level === QUALITY.level && QUALITY.applied) return;
+  QUALITY.level = level; QUALITY.applied = true;
+  Object.assign(QUALITY, QUALITY_LEVELS[level]);
+  resize();
+}
 function resize() {
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
   const iw = window.innerWidth, ih = window.innerHeight;
   PORTRAIT = ih > iw;
   SHORT = ih < 520;                    // landscape phone: short screen
+  // Cap pixel ratio: full device DPR (often 3 on phones) is the single
+  // biggest fill-rate cost. Phones get a lower cap than desktop.
+  const cap = (iw <= 900 || SHORT) ? Math.min(QUALITY.dprCap, 1.5) : QUALITY.dprCap;
+  DPR = Math.min(window.devicePixelRatio || 1, cap);
   // Zoom out on narrow screens so ~700 world px stay visible: character,
   // snowman and aim target remain reachable. Desktop/large: VIEW = 1.
   // (Portrait phones get a rotate prompt overlay instead of gameplay.)
   VIEW = Math.max(0.52, Math.min(1, iw / 700));
   W = iw / VIEW; H = ih / VIEW;
-  canvas.width = iw * DPR; canvas.height = ih * DPR;
+  canvas.width = Math.round(iw * DPR); canvas.height = Math.round(ih * DPR);
+  ctx = mainCtx;
   ctx.setTransform(DPR * VIEW, 0, 0, DPR * VIEW, 0, 0);
+  sceneryDirty = true;
 }
 const toLogicalX = cx => cx / VIEW;
 const toLogicalY = cy => cy / VIEW;
 window.addEventListener('resize', resize);
 window.addEventListener('orientationchange', resize);
+// Phones / low-core devices start one step lighter; adaptive quality
+// can still step back up if frames are fast.
+if (window.innerWidth <= 900 ||
+    (typeof navigator !== 'undefined' && (navigator.hardwareConcurrency || 8) <= 4)) {
+  QUALITY.level = 1; Object.assign(QUALITY, QUALITY_LEVELS[1]);
+}
+QUALITY.applied = true;
 resize();
 
 const WORLD_W = 2600;
@@ -39,6 +70,8 @@ const uid = () => 'e' + (uidC++) + Math.random().toString(36).slice(2, 7);
 /* ---------- ground snow depth (depletable, trench-forming) ---------- */
 const COLS = 260, COL_W = WORLD_W / COLS;
 let snowDepth = new Float32Array(COLS).fill(26);
+const snowGainFactor = new Float32Array(COLS);
+for (let i = 0; i < COLS; i++) snowGainFactor[i] = 0.7 + 0.3 * Math.sin(i * 1.7);
 const colAt = x => clamp(Math.floor(x / COL_W), 0, COLS - 1);
 function groundBaseY() { return H * (SHORT ? 0.70 : 0.78); }
 function groundY(x) {
@@ -62,34 +95,38 @@ const state = {
   weather: 'steady', weatherFrom: 'steady', weatherT: 1,
   weatherTimer: rand(45, 80),
   dayT: 0.32,             // 0..1 (0.25 sunrise, 0.5 noon, 0.75 dusk, 0/1 midnight)
-  windGust: 0, score: 0, combo: 0, comboT: 0,
+  windGust: 0, score: 0, combo: 0, comboT: 0, time: 0,
   camX: 700, sound: true, botLobby: false,
 };
-function weatherMix() {
+function computeWeatherMix() {
   const a = WEATHER[state.weatherFrom], b = WEATHER[state.weather], t = state.weatherT;
-  const m = {};
-  for (const k of ['snow', 'wind', 'fog', 'cloud', 'direct']) m[k] = lerp(a[k], b[k], t);
-  return m;
+  return { snow: lerp(a.snow, b.snow, t), wind: lerp(a.wind, b.wind, t),
+           fog: lerp(a.fog, b.fog, t), cloud: lerp(a.cloud, b.cloud, t),
+           direct: lerp(a.direct, b.direct, t) };
 }
+/* Per-frame caches: weather mix / sun / phase were recomputed (and
+   allocated) dozens of times per frame by every draw helper. */
+let frameCount = 0, cacheFrame = -1, cWM = null, cSun = null, cPhase = 'day';
+function refreshCaches() {
+  cWM = computeWeatherMix();
+  const ang = (state.dayT - 0.25) * TAU;
+  const elev = Math.sin(ang);
+  cSun = { elev, azim: Math.cos(ang), isDay: elev > -0.08 };
+  const t = state.dayT;
+  cPhase = (t > 0.2 && t < 0.32) ? 'sunrise'
+         : (t >= 0.32 && t < 0.68) ? 'day'
+         : (t >= 0.68 && t < 0.8) ? 'dusk' : 'night';
+  cacheFrame = frameCount;
+}
+function weatherMix() { if (cacheFrame !== frameCount) refreshCaches(); return cWM; }
 function setWeather(w, announce = true) {
   if (!WEATHER[w] || w === state.weather) return;
   state.weatherFrom = state.weather; state.weather = w; state.weatherT = 0;
   if (announce) toast('🌦️ ' + WEATHER[w].label);
 }
-/* sun elevation -1..1 and light direction */
-function sunInfo() {
-  const ang = (state.dayT - 0.25) * TAU;         // sunrise at 0.25
-  const elev = Math.sin(ang);
-  const azim = Math.cos(ang);                     // -1 east .. 1 west
-  return { elev, azim, isDay: elev > -0.08 };
-}
-function phaseName() {
-  const t = state.dayT;
-  if (t > 0.2 && t < 0.32) return 'sunrise';
-  if (t >= 0.32 && t < 0.68) return 'day';
-  if (t >= 0.68 && t < 0.8) return 'dusk';
-  return 'night';
-}
+/* sun elevation -1..1 and light direction (cached per frame) */
+function sunInfo() { if (cacheFrame !== frameCount) refreshCaches(); return cSun; }
+function phaseName() { if (cacheFrame !== frameCount) refreshCaches(); return cPhase; }
 
 /* ---------- audio (soft synth) ---------- */
 let AC = null;
@@ -141,15 +178,20 @@ let chunks = [];     // flying snow chunks
 let flakes = [];
 let sparkles = [];
 let remotePlayers = {};  // id -> {id,name,avatar,x,pose,facing,carryR,react,bubble,tx}
+let remoteArr = [], remoteDirty = true;
+function getRemote() {
+  if (remoteDirty) { remoteArr = Object.values(remotePlayers); remoteDirty = false; }
+  return remoteArr;
+}
 let bots = [];
 const HIT_LINES = ['Aree!', 'Thanda! 🥶', 'Nice shot!', 'Amar pala!', 'Ouch!', 'Hehe!', 'Brr!', 'Wait wait!'];
 const REACTS = ['jump', 'shake', 'duck', 'wave', 'spin'];
 
 const player = {
-  x: 1300, facing: 1, pose: 'idle', walkPhase: 0, speed: 0,
+  x: 1300, facing: 1, pose: 'idle', walkPhase: 0, speed: 0, velX: 0,
   carry: null,            // ball being held
   rolling: null,          // ball being rolled on ground
-  action: null,           // {kind:'stack', targetX, ball} auto-walk
+  action: null,           // {kind:'pickup', ball} walk-to-pickup (empty hands only)
   throwAnim: 0, react: null, reactT: 0, bubble: '', bubbleT: 0,
   handLift: 96,           // how high the held ball is (px above ground)
   aiming: false,          // press-holding with a ball: cursor stack/throw
@@ -205,7 +247,7 @@ function connectMulti(joinMsg) {
         state.botLobby = !!m.botLobby;
         state.dayT = ((m.dayElapsed / DAY_LEN) + 0.32) % 1;
         setWeather(m.weather, false);
-        remotePlayers = {};
+        remotePlayers = {}; remoteDirty = true;
         for (const p of m.players) if (p.id !== myId)
           remotePlayers[p.id] = { ...p, tx: p.x };
         balls = []; snowmen = []; piles = [];
@@ -216,17 +258,20 @@ function connectMulti(joinMsg) {
         if (!settled) { settled = true; reject(new Error(m.message)); }
         else toast('⚠️ ' + m.message);
       } else if (m.type === 'player_joined') {
-        remotePlayers[m.player.id] = { ...m.player, tx: m.player.x };
+        remotePlayers[m.player.id] = { ...m.player, tx: m.player.x }; remoteDirty = true;
         toast('👋 ' + m.player.name + ' joined'); updatePlayersChip();
       } else if (m.type === 'player_left') {
         const p = remotePlayers[m.playerId];
         if (p) toast('👋 ' + p.name + ' left');
-        delete remotePlayers[m.playerId]; updatePlayersChip();
+        delete remotePlayers[m.playerId]; remoteDirty = true; updatePlayersChip();
       } else if (m.type === 'player') {
-        const p = remotePlayers[m.player.id] || (remotePlayers[m.player.id] = { ...m.player });
+        const p = remotePlayers[m.player.id] ||
+          (remoteDirty = true, remotePlayers[m.player.id] = { ...m.player });
         Object.assign(p, m.player); p.tx = m.player.x;
       } else if (m.type === 'entity') {
         applyRemoteEntity(m.entity);
+      } else if (m.type === 'entities') {
+        for (const e of m.entities) applyRemoteEntity(e);
       } else if (m.type === 'entity_del') {
         balls = balls.filter(b => b.id !== m.id);
         snowmen = snowmen.filter(s => s.id !== m.id);
@@ -263,28 +308,37 @@ function updateRoomChip(code) {
 function updatePlayersChip() {
   const chip = document.getElementById('playersChip');
   if (state.mode !== 'multi') { chip.classList.add('hidden'); return; }
-  const names = [player.name + ' (you)', ...Object.values(remotePlayers).map(p => p.name)];
+  const names = [player.name + ' (you)', ...getRemote().map(p => p.name)];
   chip.textContent = '👥 ' + names.join(', ');
   chip.classList.remove('hidden');
 }
-let netPlayerT = 0;
+let netPlayerT = 0, lastPlayerMsg = '';
 function netTick(dt) {
   if (state.mode !== 'multi') return;
   netPlayerT -= dt;
-  if (netPlayerT <= 0) {
-    netPlayerT = 0.08;
-    netSend({ type: 'player', state: {
-      x: Math.round(player.x), pose: player.pose, facing: player.facing,
-      carryR: player.carry ? Math.round(player.carry.r) : 0,
-      handLift: Math.round(player.handLift),
-      react: player.reactT > 0 ? player.react : null,
-      bubble: player.bubbleT > 0 ? player.bubble : '',
-    }});
-    // keep flying/rolling balls in sync
-    for (const b of balls)
-      if (b.owner === 'me' && (b.state === 'flying' || b.state === 'rolling'))
-        syncEntity(ballState(b), 'ball');
+  if (netPlayerT > 0) return;
+  netPlayerT = 0.1;                    // 10 Hz is plenty with interpolation
+  const st = {
+    x: Math.round(player.x), pose: player.pose, facing: player.facing,
+    carryR: player.carry ? Math.round(player.carry.r) : 0,
+    handLift: Math.round(player.handLift / 4) * 4,
+    react: player.reactT > 0 ? player.react : null,
+    bubble: player.bubbleT > 0 ? player.bubble : '',
+  };
+  const key = st.x + '|' + st.pose + '|' + st.facing + '|' + st.carryR + '|' +
+              st.handLift + '|' + st.react + '|' + st.bubble;
+  if (key !== lastPlayerMsg) {         // only send when something changed
+    lastPlayerMsg = key;
+    netSend({ type: 'player', state: st });
   }
+  // flying/rolling balls: one batched message instead of one per ball
+  let batch = null;
+  for (const b of balls) {
+    if (b.owner === 'me' && (b.state === 'flying' || b.state === 'rolling')) {
+      (batch || (batch = [])).push({ ...ballState(b), kind: 'ball' });
+    }
+  }
+  if (batch) netSend({ type: 'entities', entities: batch });
 }
 const ballState = b => ({ id: b.id, x: Math.round(b.x), y: Math.round(b.y),
   vx: Math.round(b.vx), vy: Math.round(b.vy), r: Math.round(b.r),
@@ -377,23 +431,21 @@ function cursorStackCandidate() {
 function stackTopY(t) {
   return groundY(t.x) - (t.kind === 'snowman' ? snowmanHeight(t.s) : t.b.r * 1.55);
 }
+const STACK_REACH = 155;   // player must be this close to stack by click
 function inStackPosition() {
-  // ball over/near a snowman or base with the hand (or cursor) raised
+  // Click-to-stack: carrying a ball, standing near a snowman/base ball,
+  // and clicking on/near it stacks — no button needed. If the player is
+  // far from the snowman/base, this is null and the click throws instead.
   if (!player.carry) return null;
   const t = cursorStackCandidate();
   if (!t) return null;
-  const raised = player.handLift > 104 || pointer.y < groundY(player.x) - 88;
-  return raised ? t : null;
+  return Math.abs(player.x - t.x) <= STACK_REACH ? t : null;
 }
 function releaseCursorAction() {
   const b = player.carry; if (!b) return;
   const t = inStackPosition();
-  if (t) {                                   // released over the snowman: stack
-    if (Math.abs(player.x - t.x) <= 135) placeStackedBall(b, t);
-    else {                                   // too far to reach: walk over, then place
-      player.action = { kind: 'stack', target: t, ball: b };
-      toast('🚶 Walking over to stack it…');
-    }
+  if (t) {                    // near the snowman/base + click/release: stack
+    placeStackedBall(b, t);   // never walk while carrying a ball
     updateActionBar();
     return;
   }
@@ -481,7 +533,7 @@ canvas.addEventListener('pointerdown', e => {
   // press into ground snow and roll to collect
   if (!player.carry && !player.rolling) {
     const depth = snowDepth[colAt(pointer.worldX)];
-    const r = clamp(9 + depth * 0.25, 10, 18);
+    const r = clamp(12 + depth * 0.3, 13, 20);
     const b = newBall(pointer.worldX, groundY(pointer.worldX) - r * 0.82, r);
     b.state = 'rolling';
     balls.push(b); player.rolling = b;
@@ -513,13 +565,15 @@ function endPointer(e) {
     player.aiming = false;
     if (player.carry) {
       const heldMs = performance.now() - pointer.downT;
-      if (heldMs < 170 && pointer.moved < 14) return;  // quick tap: keep in hand
+      // quick click near a snowman/base stacks straight away (no button);
+      // a quick tap anywhere else just keeps the ball in hand
+      if (heldMs < 170 && pointer.moved < 14 && !inStackPosition()) return;
       releaseCursorAction(); return;
     }
   }
   if (player.rolling) {
     const b = player.rolling; player.rolling = null;
-    if (b.r < 13) {           // too small: crumbles back into the snow
+    if (b.r < 11) {           // too small: crumbles back into the snow
       for (let i = 0; i < 8; i++) chunks.push({ x: b.x, y: b.y, vx: rand(-70, 70),
         vy: rand(-140, -30), r: rand(2, 5), seed: (Math.random() * 1e9) | 0, life: 0.7 });
       removeBall(b); toast('❄️ Too small — roll it bigger!');
@@ -533,29 +587,31 @@ canvas.addEventListener('pointercancel', endPointer);
 
 function rollBallTo(b, targetX) {
   const dx = targetX - b.x;
-  const step = clamp(dx, -26, 26);
+  const step = clamp(dx, -42, 42);
   const from = b.x;
   b.x = clamp(b.x + step, 50, WORLD_W - 50);
   // collect snow along the path, leaving a trench
   const dist = Math.abs(b.x - from);
   if (dist > 0.5) {
     const c = colAt(b.x);
-    const take = Math.min(snowDepth[c] - 4, dist * 0.16);
+    const take = Math.min(snowDepth[c] - 4, dist * 0.22);  // ball forms faster
     if (take > 0) {
       snowDepth[c] -= take;
-      const area = Math.PI * b.r * b.r + take * b.r * 2.4;
+      const area = Math.PI * b.r * b.r + take * b.r * 2.8;
       b.r = Math.min(64, Math.sqrt(area / Math.PI));
     }
     if (Math.random() < 0.3) sfx.roll();
   }
   b.y = groundY(b.x) - b.r * 0.82;
   player.facing = step >= 0 ? 1 : -1;
-  player.x = clamp(b.x - player.facing * (b.r + 30), 60, WORLD_W - 60);
-  syncEntity(ballState(b), 'ball');
+  const rollX = clamp(b.x - player.facing * (b.r + 30), 60, WORLD_W - 60);
+  player.x = lerp(player.x, rollX, 0.45);   // smooth follow while rolling
+  // (ball sync is batched in netTick — not on every pointermove)
 }
 function pickUpBall(b) {
   b.state = 'held'; b.vx = b.vy = 0; b.owner = 'me';
   player.carry = b; player.action = null;
+  player.velX = 0; player.speed = 0;   // ball in hand = character stops
   sfx.pickup(); syncEntity(ballState(b), 'ball');
   updateActionBar();
 }
@@ -582,7 +638,7 @@ function throwVelocity() {
   vy = clamp(vy, -1020, 260);
   // aim assist toward nearest opponent/bot in throw mode
   let best = null, bestD = 420;
-  const targets = [...Object.values(remotePlayers), ...bots];
+  const targets = [...getRemote(), ...bots];
   for (const t of targets) {
     const d = Math.abs(t.x - pointer.worldX);
     if (d < bestD) { bestD = d; best = t; }
@@ -608,7 +664,11 @@ function doThrow() {
 function doStack() {
   const b = player.carry; if (!b) return;
   const target = stackTarget();
-  player.action = { kind: 'stack', target, ball: b };
+  if (Math.abs(player.x - target.x) > STACK_REACH) {
+    toast('⛄ Come near the snowman/ball to stack — you stop while holding a ball');
+    return;
+  }
+  placeStackedBall(b, target);
   updateActionBar();
 }
 function doAction() {
@@ -643,7 +703,7 @@ function updateActionBar() {
   document.getElementById('btnDrop').disabled = !player.carry;
   document.getElementById('btnPick').disabled = !!player.carry;
   hint.textContent = player.carry
-    ? 'Press & hold, move cursor to aim (dotted line), release = throw 🎯 · over a snowman & release = stack ⛄'
+    ? 'You stop while holding a ball 🖐️ · near a snowman/ball, click it = stack ⛄ · far: hold, aim (black dotted line), release = throw 🎯'
     : 'Drag on the ground snow to roll a ball ❄️';
 }
 window.addEventListener('keydown', e => {
@@ -674,9 +734,9 @@ function updateBot(bot, dt) {
     const dir = bot.facing;
     b.x += dir * 130 * dt;
     const c = colAt(b.x);
-    const take = Math.min(snowDepth[c] - 4, 130 * dt * 0.16);
+    const take = Math.min(snowDepth[c] - 4, 130 * dt * 0.32);
     if (take > 0) { snowDepth[c] -= take;
-      b.r = Math.min(52, Math.sqrt(b.r * b.r + take * b.r * 0.75)); }
+      b.r = Math.min(52, Math.sqrt(b.r * b.r + take * b.r * 1.5)); }
     b.y = groundY(b.x) - b.r * 0.82;
     bot.x = b.x - dir * (b.r + 30);
     bot.pose = 'crouch';
@@ -779,11 +839,12 @@ function botPlace(bot, target) {
 
 /* ---------- physics + world update ---------- */
 function update(dt) {
+  frameCount++; state.time += dt;
   const wm = weatherMix();
   state.weatherT = Math.min(1, state.weatherT + dt / 9);
   state.dayT = (state.dayT + dt / DAY_LEN) % 1;
-  state.windGust = Math.sin(performance.now() * 0.00035) * wm.wind
-                 + Math.sin(performance.now() * 0.0013) * wm.wind * 0.5;
+  state.windGust = Math.sin(state.time * 0.35) * wm.wind
+                 + Math.sin(state.time * 1.3) * wm.wind * 0.5;
   if (state.mode === 'solo') {
     state.weatherTimer -= dt;
     if (state.weatherTimer <= 0) {
@@ -795,13 +856,15 @@ function update(dt) {
   if (state.comboT > 0) { state.comboT -= dt; if (state.comboT <= 0) state.combo = 0; }
 
   // snow accumulates on the ground
-  const gain = wm.snow * dt * 0.55;
-  for (let i = 0; i < COLS; i++)
-    snowDepth[i] = Math.min(46, snowDepth[i] + gain * (0.7 + 0.3 * Math.sin(i * 1.7)));
+  const gain = wm.snow * dt * 0.85;   // ground refills a bit faster too
+  for (let i = 0; i < COLS; i++) {
+    const d = snowDepth[i] + gain * snowGainFactor[i];
+    snowDepth[i] = d > 46 ? 46 : d;
+  }
 
   updatePlayer(dt);
   for (const bot of bots) updateBot(bot, dt);
-  for (const p of Object.values(remotePlayers)) {
+  for (const p of getRemote()) {
     p.x = lerp(p.x, p.tx ?? p.x, Math.min(1, dt * 10));
     if (p.reactT > 0) p.reactT -= dt;
   }
@@ -815,11 +878,18 @@ function update(dt) {
     snowDepth[c] = Math.min(48, snowDepth[c] + dt * 0.25);
   }
   piles = piles.filter(p => p.h > 3);
-  chunks = chunks.filter(c => {
+  // chunks: in-place compaction (no per-frame array allocation), capped
+  if (chunks.length > QUALITY.chunkCap)
+    chunks.splice(0, chunks.length - QUALITY.chunkCap);
+  let cw = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i];
     c.life -= dt; c.vy += 1300 * dt; c.x += c.vx * dt; c.y += c.vy * dt;
-    if (c.y > groundY(c.x)) { c.y = groundY(c.x); c.vy *= -0.25; c.vx *= 0.6; }
-    return c.life > 0;
-  });
+    const gy = groundY(c.x);
+    if (c.y > gy) { c.y = gy; c.vy *= -0.25; c.vx *= 0.6; }
+    if (c.life > 0) chunks[cw++] = c;
+  }
+  chunks.length = cw;
   updateFlakes(dt, wm);
   netTick(dt);
 }
@@ -831,37 +901,46 @@ function updatePlayer(dt) {
   player.throwAnim = Math.max(0, player.throwAnim - dt);
 
   let targetX = null;
-  if (player.action) {
+  if (player.carry) {
+    // Ball in hand = character stops. No walking while carrying, ever:
+    // stack by clicking near the snowman/base, or throw from where you stand.
+    player.action = null;
+    player.velX = 0; player.speed = 0;
+    if (pointer.worldX !== player.x)
+      player.facing = pointer.worldX >= player.x ? 1 : -1;
+  } else if (player.action) {
     const a = player.action;
-    targetX = a.kind === 'stack' ? a.target.x : a.ball.x;
-    if (Math.abs(targetX - player.x) <= (a.kind === 'stack' ? 86 : 60)) {
-      if (a.kind === 'stack') { placeStackedBall(a.ball, a.target); }
-      else if (a.ball.state === 'loose') pickUpBall(a.ball);
+    targetX = a.ball.x;                       // walk to pick up (empty hands)
+    if (Math.abs(targetX - player.x) <= 60) {
+      if (a.ball.state === 'loose') pickUpBall(a.ball);
       player.action = null; updateActionBar();
       targetX = null;
     }
   } else if (!player.rolling && state.mode !== 'menu') {
     targetX = clamp(pointer.worldX, 60, WORLD_W - 60);
-    if (player.aiming) {
-      // press-hold aiming: stand still, otherwise the character runs to the
-      // cursor, dx collapses to ~0 and the throw drops at his feet
-      targetX = null;
-      player.facing = pointer.worldX >= player.x ? 1 : -1;
-    }
   }
-  if (targetX !== null && Math.abs(targetX - player.x) > 10) {
-    const heavy = player.carry ? clamp(40 / player.carry.r, 0.42, 1) : 1;
-    const sp = 245 * heavy;
+  if (targetX !== null) {
+    // slower, smoother walking: ease in/out, speed scales with distance
     const dx = targetX - player.x;
-    player.x += clamp(dx, -sp * dt, sp * dt);
-    player.facing = dx >= 0 ? 1 : -1;
-    player.walkPhase += dt * 10 * heavy;
-    player.speed = sp;
-  } else player.speed = 0;
+    const MAX_WALK = 165;                     // was 245 — calmer pace
+    const desired = Math.abs(dx) <= 8 ? 0 : clamp(dx * 2.1, -MAX_WALK, MAX_WALK);
+    player.velX = lerp(player.velX || 0, desired, 1 - Math.exp(-dt * 5.5));
+    if (Math.abs(desired) < 1 && Math.abs(player.velX) < 4) player.velX = 0;
+    player.x = clamp(player.x + player.velX * dt, 60, WORLD_W - 60);
+    player.speed = Math.abs(player.velX);
+    if (player.speed > 10) {
+      player.facing = player.velX >= 0 ? 1 : -1;
+      player.walkPhase += dt * (3.5 + player.speed * 0.038);
+    }
+  } else if (!player.carry) {
+    player.velX = lerp(player.velX || 0, 0, 1 - Math.exp(-dt * 8));
+    if (Math.abs(player.velX) < 4) player.velX = 0;
+    player.speed = Math.abs(player.velX);
+  }
 
   if (player.rolling) player.pose = 'crouch';
   else if (player.throwAnim > 0) player.pose = 'throw';
-  else if (player.carry) player.pose = player.speed > 0 ? 'carrywalk' : 'carry';
+  else if (player.carry) player.pose = 'carry';   // stands still holding ball
   else if (player.speed > 0) player.pose = 'walk';
   else player.pose = 'idle';
 
@@ -872,7 +951,7 @@ function updatePlayer(dt) {
     let targetLift = clamp(gy - pointer.y, HAND_LOW, handMaxLift(b));
     // stacking: near a snowman/base with cursor raised, reach its top
     const cand = cursorStackCandidate();
-    if (cand && pointer.y < gy - 88 && Math.abs(player.x - cand.x) < 260) {
+    if (cand && Math.abs(player.x - cand.x) <= STACK_REACH) {
       const topLift = gy - stackTopY(cand) + b.r * 0.55;
       targetLift = clamp(Math.max(targetLift, topLift), HAND_LOW, 198);
     }
@@ -949,7 +1028,7 @@ function updateBalls(dt, wm) {
         b.vx -= b.vx * 1.6 * dt;                              // rolling friction
         b.x += b.vx * dt;
         const c = colAt(b.x);                                  // scoop as it rolls
-        const take = Math.min(snowDepth[c] - 5, Math.abs(b.vx) * dt * 0.05);
+        const take = Math.min(snowDepth[c] - 5, Math.abs(b.vx) * dt * 0.1);
         if (take > 0 && b.r < 60) { snowDepth[c] -= take; b.r += take * 0.12; }
       } else b.vx = 0;
       b.y = lerp(b.y, gy, Math.min(1, dt * 14));
@@ -971,7 +1050,7 @@ function checkBallHits(b) {
   if (b.owner !== 'me') targets.push({ who: 'me', x: player.x, react: reactPlayer });
   for (const bot of bots)
     if (b.owner !== bot.id) targets.push({ who: bot.id, x: bot.x, react: () => reactBot(bot) });
-  for (const p of Object.values(remotePlayers))
+  for (const p of getRemote())
     if (b.owner !== p.id) targets.push({ who: p.id, x: p.x, react: () => {
       if (b.owner === 'me') { netSend({ type: 'hit', targetId: p.id }); addScore(15); }
     }});
@@ -1008,16 +1087,17 @@ function updateSnowmen(dt, wm) {
   }
 }
 function updateFlakes(dt, wm) {
-  const target = Math.floor(40 + wm.snow * 340);
+  const target = Math.floor((40 + wm.snow * 340) * QUALITY.flakeScale);
   while (flakes.length < target)
     flakes.push({ x: state.camX + rand(-80, W + 80), y: rand(-40, -5),
       r: rand(1, 3.4), ph: rand(0, TAU), fall: rand(0.7, 1.3) });
   if (flakes.length > target) flakes.length = target;
+  const t = state.time, windX = state.windGust * 190;
+  const fallScale = dt * (0.7 + wm.snow * 0.55);
   for (const f of flakes) {
     const terminal = 46 + f.r * 26;                 // fluttering terminal velocity
-    f.y += terminal * f.fall * dt * (0.7 + wm.snow * 0.55);
-    f.x += (Math.sin(performance.now() * 0.001 + f.ph) * 26
-            + state.windGust * 190) * dt;
+    f.y += terminal * f.fall * fallScale;
+    f.x += (Math.sin(t + f.ph) * 26 + windX) * dt;
     if (f.y > H + 6 || f.x < state.camX - 120 || f.x > state.camX + W + 120) {
       f.x = state.camX + rand(-80, W + 80); f.y = rand(-40, -5);
     }
@@ -1025,37 +1105,100 @@ function updateFlakes(dt, wm) {
 }
 
 /* ---------- rendering helpers ---------- */
+/* Pre-rendered sprites + scenery layers: static art (pines, cabin body,
+   mountains, forest) is drawn once to offscreen canvases and blitted,
+   instead of hundreds of path fills every frame. */
+function makeSprite(w, h, scale, draw) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w * scale));
+  c.height = Math.max(1, Math.round(h * scale));
+  const g = c.getContext('2d');
+  g.setTransform(scale, 0, 0, scale, 0, 0);
+  const saved = ctx; ctx = g;
+  try { draw(g); } finally { ctx = saved; }
+  return c;
+}
+const glowSprites = {};
+function glowSprite(kind) {
+  if (glowSprites[kind]) return glowSprites[kind];
+  const stops = kind === 'warm' ? ['rgba(255,205,120,1)', 'rgba(255,190,90,0)']
+              : kind === 'cool' ? ['rgba(215,230,255,1)', 'rgba(210,225,255,0)']
+              : ['rgba(255,240,200,1)', 'rgba(255,236,190,0)'];
+  const c = makeSprite(256, 256, 1, g => {
+    const gr = g.createRadialGradient(128, 128, 4, 128, 128, 128);
+    gr.addColorStop(0, stops[0]); gr.addColorStop(1, stops[1]);
+    g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+  });
+  glowSprites[kind] = c;
+  return c;
+}
+function drawGlow(kind, x, y, rx, ry, alpha) {
+  if (alpha <= 0.01) return;
+  ctx.globalAlpha = Math.min(1, alpha);
+  ctx.drawImage(glowSprite(kind), x - rx, y - ry, rx * 2, ry * 2);
+  ctx.globalAlpha = 1;
+}
+const layerCache = {};
+function drawCachedLayer(name, par, margin, drawFn) {
+  const S = DPR * VIEW;
+  const key = [Math.round(W), Math.round(H), phaseName() === 'night' ? 1 : 0,
+               Math.round(S * 100)].join('|');
+  let L = layerCache[name];
+  let dx = L ? -(state.camX - L.cam) * par : 0;
+  if (!L || L.key !== key || sceneryDirty || Math.abs(dx) > margin * 0.75) {
+    const w = W + margin * 2;
+    const c = document.createElement('canvas');
+    c.width = Math.round(w * S); c.height = Math.round(H * S);
+    const g = c.getContext('2d');
+    g.setTransform(S, 0, 0, S, margin * S, 0);
+    const saved = ctx; ctx = g;
+    try { drawFn(margin); } finally { ctx = saved; }
+    L = layerCache[name] = { canvas: c, cam: state.camX, key };
+    dx = 0;
+  }
+  ctx.drawImage(L.canvas, -margin + dx, 0, W + margin * 2, H);
+}
+const bumpCache = new Map();
+function bumpsFor(seed) {
+  let b = bumpCache.get(seed);
+  if (!b) {
+    if (bumpCache.size > 500) bumpCache.clear();
+    const rnd = mulberry(seed);
+    b = new Float32Array(14);
+    for (let i = 0; i < 14; i++) b[i] = 0.9 + rnd() * 0.17;
+    bumpCache.set(seed, b);
+  }
+  return b;
+}
 function lumpyPath(x, y, r, seed, squash = 0, flat = 0.82) {
-  const rnd = mulberry(seed);
-  const pts = [];
-  const n = 14;
-  const bumps = [];
-  for (let i = 0; i < n; i++) bumps.push(0.9 + rnd() * 0.17);
-  for (let i = 0; i < n; i++) {
-    const a = (i / n) * TAU;
-    const rr = r * bumps[i];
-    pts.push([x + Math.cos(a) * rr, y + Math.sin(a) * rr * flat * (1 - squash)]);
-  }
+  const n = 14, bumps = bumpsFor(seed);
+  const yScale = flat * (1 - squash);
   ctx.beginPath();
+  let firstMx = 0, firstMy = 0, p0x = 0, p0y = 0;
   for (let i = 0; i < n; i++) {
-    const p = pts[i], q = pts[(i + 1) % n];
-    const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2;
-    if (i === 0) ctx.moveTo(mx, my);
-    else {
-      const prev = pts[i];
-      ctx.quadraticCurveTo(prev[0], prev[1], mx, my);
-    }
+    const a = (i / n) * TAU, rr = r * bumps[i];
+    const px = x + Math.cos(a) * rr, py = y + Math.sin(a) * rr * yScale;
+    const nIdx = (i + 1) % n, na = (nIdx / n) * TAU, nrr = r * bumps[nIdx];
+    const mx = (px + x + Math.cos(na) * nrr) / 2;
+    const my = (py + y + Math.sin(na) * nrr * yScale) / 2;
+    if (i === 0) { ctx.moveTo(mx, my); firstMx = mx; firstMy = my; p0x = px; p0y = py; }
+    else ctx.quadraticCurveTo(px, py, mx, my);
   }
-  const p0 = pts[0], q0 = pts[1];
-  ctx.quadraticCurveTo(p0[0], p0[1], (p0[0] + q0[0]) / 2, (p0[1] + q0[1]) / 2);
+  ctx.quadraticCurveTo(p0x, p0y, firstMx, firstMy);
   ctx.closePath();
 }
-function snowBallFill(x, y, r, seed, squash = 0, flat = 0.82) {
+function snowBallFillRaw(x, y, r, seed, squash = 0, flat = 0.82, cheap = false) {
+  const night = phaseName() === 'night';
+  if (cheap) {   // chunks / pile lumps: flat fill, no gradient or clip
+    lumpyPath(x, y, r, seed, squash, flat);
+    ctx.fillStyle = night ? '#c3d2ec' : '#f2f7fd';
+    ctx.fill();
+    return;
+  }
   const sun = sunInfo(), wm = weatherMix();
   const lx = x - sun.azim * r * 0.55 * wm.direct - r * 0.2;
   const ly = y - r * (0.35 + Math.max(0, sun.elev) * 0.4);
   const g = ctx.createRadialGradient(lx, ly, r * 0.1, x, y, r * 1.25);
-  const night = phaseName() === 'night';
   g.addColorStop(0, night ? '#e8eefc' : '#ffffff');
   g.addColorStop(0.65, night ? '#b9c6e4' : '#eef4fb');
   g.addColorStop(1, night ? '#7e90b8' : '#c3d4e8');
@@ -1068,68 +1211,99 @@ function snowBallFill(x, y, r, seed, squash = 0, flat = 0.82) {
   ctx.ellipse(x, y + r * flat * 0.72, r * 0.95, r * 0.34, 0, 0, TAU); ctx.fill();
   ctx.restore();
 }
+/* Balls/snowman layers are cached sprites per seed (lumpy shape + shading
+   baked in); only squashing balls draw directly. */
+const ballSprites = new Map();
+function snowBallFill(x, y, r, seed, squash = 0, flat = 0.82, cheap = false) {
+  if (cheap || squash > 0.05) { snowBallFillRaw(x, y, r, seed, squash, flat, cheap); return; }
+  const key = seed + '|' + (phaseName() === 'night' ? 1 : 0) + '|' + Math.round(flat * 50);
+  let spr = ballSprites.get(key);
+  if (!spr) {
+    if (ballSprites.size > 220) ballSprites.clear();
+    spr = makeSprite(115, 115, 2, () => snowBallFillRaw(57.5, 57.5, 50, seed, 0, flat));
+    ballSprites.set(key, spr);
+  }
+  const d = r * 2.3;
+  ctx.drawImage(spr, x - d / 2, y - d / 2, d, d);
+}
 function drawShadow(x, y, w, alpha = 0.22) {
   const sun = sunInfo(), wm = weatherMix();
   const len = clamp(1.6 - Math.max(0, sun.elev), 0.5, 1.8);
-  ctx.save();
   ctx.fillStyle = `rgba(40,60,100,${alpha * (0.35 + wm.direct * 0.65)})`;
   ctx.beginPath();
-  ctx.ellipse(x + sun.azim * w * 0.55 * len, y + 3, w * len * 0.62, w * 0.16, 0, 0, TAU);
-  ctx.fill(); ctx.restore();
+  ctx.ellipse(x - state.camX + sun.azim * w * 0.55 * len, y + 3, w * len * 0.62, w * 0.16, 0, 0, TAU);
+  ctx.fill();
 }
+const SKY_STOPS = [
+  [0.0,  ['#0b1530', '#16264d', '#24365e']],
+  [0.22, ['#2c3e63', '#7a6a8a', '#e8a37c']],
+  [0.3,  ['#7fb2dd', '#c9ddef', '#f6e3c8']],
+  [0.5,  ['#6fb1e8', '#bcdcf5', '#eef6fd']],
+  [0.68, ['#6d8fc4', '#c9b8c9', '#f2c49b']],
+  [0.78, ['#3a4470', '#8a5f7d', '#e88a5f']],
+  [0.86, ['#141f3d', '#22335c', '#31497a']],
+  [1.0,  ['#0b1530', '#16264d', '#24365e']],
+].map(([t, cols]) => [t, cols.map(c =>
+  [parseInt(c.slice(1, 3), 16), parseInt(c.slice(3, 5), 16), parseInt(c.slice(5, 7), 16)])]);
+let skyCache = { key: '', cols: null, grad: null, gradKey: '' };
 function skyColours() {
   const t = state.dayT, wm = weatherMix();
-  const stops = [
-    [0.0,  ['#0b1530', '#16264d', '#24365e']],
-    [0.22, ['#2c3e63', '#7a6a8a', '#e8a37c']],
-    [0.3,  ['#7fb2dd', '#c9ddef', '#f6e3c8']],
-    [0.5,  ['#6fb1e8', '#bcdcf5', '#eef6fd']],
-    [0.68, ['#6d8fc4', '#c9b8c9', '#f2c49b']],
-    [0.78, ['#3a4470', '#8a5f7d', '#e88a5f']],
-    [0.86, ['#141f3d', '#22335c', '#31497a']],
-    [1.0,  ['#0b1530', '#16264d', '#24365e']],
-  ];
-  let a = stops[0], b = stops[stops.length - 1];
-  for (let i = 0; i < stops.length - 1; i++)
-    if (t >= stops[i][0] && t <= stops[i + 1][0]) { a = stops[i]; b = stops[i + 1]; break; }
+  const key = Math.round(t * 480) + '|' + Math.round(wm.cloud * 40);
+  if (skyCache.key === key) return skyCache.cols;
+  let a = SKY_STOPS[0], b = SKY_STOPS[SKY_STOPS.length - 1];
+  for (let i = 0; i < SKY_STOPS.length - 1; i++)
+    if (t >= SKY_STOPS[i][0] && t <= SKY_STOPS[i + 1][0]) { a = SKY_STOPS[i]; b = SKY_STOPS[i + 1]; break; }
   const f = clamp((t - a[0]) / Math.max(0.001, b[0] - a[0]), 0, 1);
-  const mix = (c1, c2) => {
-    const p = c => [parseInt(c.slice(1, 3), 16), parseInt(c.slice(3, 5), 16), parseInt(c.slice(5, 7), 16)];
-    const A = p(c1), B = p(c2);
-    // grey out with cloud cover
+  const cc = wm.cloud * 0.55;
+  const mix = (A, B) => {
     const grey = (A[0] + A[1] + A[2]) / 3, greyB = (B[0] + B[1] + B[2]) / 3;
-    const cc = wm.cloud * 0.55;
-    const r = lerp(lerp(A[0], B[0], f), lerp(grey, greyB, f), cc);
-    const g = lerp(lerp(A[1], B[1], f), lerp(grey, greyB, f), cc);
-    const bl = lerp(lerp(A[2], B[2], f), lerp(grey, greyB, f), cc);
-    return `rgb(${r|0},${g|0},${bl|0})`;
+    const g = lerp(grey, greyB, f);
+    return `rgb(${lerp(lerp(A[0], B[0], f), g, cc)|0},${lerp(lerp(A[1], B[1], f), g, cc)|0},${lerp(lerp(A[2], B[2], f), g, cc)|0})`;
   };
-  return [mix(a[1][0], b[1][0]), mix(a[1][1], b[1][1]), mix(a[1][2], b[1][2])];
+  skyCache = { key, cols: [mix(a[1][0], b[1][0]), mix(a[1][1], b[1][1]), mix(a[1][2], b[1][2])],
+               grad: null, gradKey: '' };
+  return skyCache.cols;
 }
 
 const stars = Array.from({ length: 170 }, (_, i) => {
   const r = mulberry(i * 77 + 5);
   return { x: r(), y: r() * 0.55, r: 0.6 + r() * 1.5, ph: r() * TAU };
 });
+const cloudSeeds = Array.from({ length: 12 }, (_, i) => {
+  const r = mulberry(i * 131 + 7);
+  return { x: r(), y: r(), s: 0.7 + r() * 1.1 };
+});
 function drawSky() {
   const [c1, c2, c3] = skyColours();
-  const g = ctx.createLinearGradient(0, 0, 0, H);
-  g.addColorStop(0, c1); g.addColorStop(0.55, c2); g.addColorStop(1, c3);
-  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  const gKey = skyCache.key + '|' + Math.round(H);
+  if (skyCache.gradKey !== gKey) {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, c1); g.addColorStop(0.55, c2); g.addColorStop(1, c3);
+    skyCache.grad = g; skyCache.gradKey = gKey;
+  }
+  ctx.fillStyle = skyCache.grad; ctx.fillRect(0, 0, W, H);
   const sun = sunInfo(), wm = weatherMix(), phase = phaseName();
   const nightness = clamp(-sun.elev * 2.2, 0, 1) * (1 - wm.cloud * 0.75);
   if (nightness > 0.03) {
-    for (const s of stars) {
-      const tw = 0.55 + 0.45 * Math.sin(performance.now() * 0.0016 + s.ph);
-      ctx.fillStyle = `rgba(255,255,255,${nightness * tw})`;
-      ctx.beginPath(); ctx.arc(s.x * W, s.y * H, s.r, 0, TAU); ctx.fill();
+    // stars batched into 3 twinkle buckets (3 fills instead of 170)
+    for (let bucket = 0; bucket < 3; bucket++) {
+      ctx.fillStyle = `rgba(255,255,255,${nightness * (0.35 + bucket * 0.3)})`;
+      ctx.beginPath();
+      for (let i = bucket; i < stars.length; i += 3) {
+        const s = stars[i];
+        const tw = 0.55 + 0.45 * Math.sin(state.time * 1.6 + s.ph);
+        if (tw < 0.25 + bucket * 0.22) continue;
+        ctx.moveTo(s.x * W + s.r, s.y * H);
+        ctx.arc(s.x * W, s.y * H, s.r, 0, TAU);
+      }
+      ctx.fill();
     }
     // aurora
     if (nightness > 0.45 && wm.cloud < 0.45) {
-      const t = performance.now() * 0.00022;
-      for (let band = 0; band < 3; band++) {
+      const t = state.time * 0.22;
+      for (let band = 0; band < QUALITY.auroraBands; band++) {
         ctx.beginPath();
-        for (let x = 0; x <= W; x += 24) {
+        for (let x = 0; x <= W; x += 36) {
           const y = H * (0.1 + band * 0.055)
             + Math.sin(x * 0.004 + t * 3 + band * 1.7) * 26
             + Math.sin(x * 0.011 - t * 2) * 10;
@@ -1140,72 +1314,77 @@ function drawSky() {
       }
     }
   }
-  // sun / moon
+  // sun / moon (pre-rendered glow sprite, no per-frame gradient)
   const cx = W * (0.5 - sun.azim * 0.38), cy = H * 0.62 - Math.max(-0.25, sun.elev) * H * 0.5;
   if (sun.elev > -0.12) {
-    const glow = ctx.createRadialGradient(cx, cy, 8, cx, cy, 190);
-    glow.addColorStop(0, `rgba(255,236,190,${0.75 * wm.direct + 0.1})`);
-    glow.addColorStop(1, 'rgba(255,236,190,0)');
-    ctx.fillStyle = glow; ctx.fillRect(cx - 200, cy - 200, 400, 400);
+    drawGlow('sun', cx, cy, 200, 200, 0.75 * wm.direct + 0.1);
     ctx.fillStyle = phase === 'sunrise' || phase === 'dusk' ? '#ffb26b' : '#fff3cf';
     ctx.beginPath(); ctx.arc(cx, cy, 30, 0, TAU); ctx.fill();
   } else {
     const mx = W * 0.78, my = H * 0.16;
-    const glow = ctx.createRadialGradient(mx, my, 6, mx, my, 130);
-    glow.addColorStop(0, `rgba(210,225,255,${0.5 * (1 - wm.cloud * 0.7)})`);
-    glow.addColorStop(1, 'rgba(210,225,255,0)');
-    ctx.fillStyle = glow; ctx.fillRect(mx - 140, my - 140, 280, 280);
+    drawGlow('cool', mx, my, 140, 140, 0.5 * (1 - wm.cloud * 0.7));
     ctx.fillStyle = '#eef2fb';
     ctx.beginPath(); ctx.arc(mx, my, 24, 0, TAU); ctx.fill();
     ctx.fillStyle = 'rgba(160,175,205,.55)';
-    for (const [dx, dy, r] of [[-7, -4, 5], [6, 6, 4], [9, -8, 3]]) {
-      ctx.beginPath(); ctx.arc(mx + dx, my + dy, r, 0, TAU); ctx.fill();
-    }
-  }
-  // clouds
-  const cloudN = Math.floor(3 + wm.cloud * 9);
-  ctx.fillStyle = phase === 'night' ? 'rgba(30,42,70,.75)' : 'rgba(255,255,255,.8)';
-  for (let i = 0; i < cloudN; i++) {
-    const r = mulberry(i * 131 + 7);
-    const speed = 4 + wm.wind * 26;
-    const x = ((r() * (W + 420) + performance.now() * 0.001 * speed) % (W + 420)) - 210;
-    const y = 26 + r() * H * 0.24, s = 0.7 + r() * 1.1;
     ctx.beginPath();
-    ctx.ellipse(x, y, 74 * s, 20 * s, 0, 0, TAU);
-    ctx.ellipse(x - 42 * s, y + 6 * s, 48 * s, 15 * s, 0, 0, TAU);
-    ctx.ellipse(x + 46 * s, y + 5 * s, 52 * s, 16 * s, 0, 0, TAU);
+    for (const [dx, dy, r] of [[-7, -4, 5], [6, 6, 4], [9, -8, 3]]) {
+      ctx.moveTo(mx + dx + r, my + dy);
+      ctx.arc(mx + dx, my + dy, r, 0, TAU);
+    }
     ctx.fill();
   }
+  // clouds: precomputed seeds, one batched path
+  const cloudN = Math.floor(3 + wm.cloud * 9);
+  ctx.fillStyle = phase === 'night' ? 'rgba(30,42,70,.75)' : 'rgba(255,255,255,.8)';
+  const speed = 4 + wm.wind * 26;
+  ctx.beginPath();
+  for (let i = 0; i < cloudN; i++) {
+    const c = cloudSeeds[i];
+    const x = ((c.x * (W + 420) + state.time * speed) % (W + 420)) - 210;
+    const y = 26 + c.y * H * 0.24, sc = c.s;
+    ctx.moveTo(x + 74 * sc, y);
+    ctx.ellipse(x, y, 74 * sc, 20 * sc, 0, 0, TAU);
+    ctx.moveTo(x - 42 * sc + 48 * sc, y + 6 * sc);
+    ctx.ellipse(x - 42 * sc, y + 6 * sc, 48 * sc, 15 * sc, 0, 0, TAU);
+    ctx.moveTo(x + 46 * sc + 52 * sc, y + 5 * sc);
+    ctx.ellipse(x + 46 * sc, y + 5 * sc, 52 * sc, 16 * sc, 0, 0, TAU);
+  }
+  ctx.fill();
 }
-function drawMountains() {
+function drawMountainsRaw(margin) {
   const par = state.camX * 0.25, base = groundBaseY() + 26;
   const night = phaseName() === 'night';
   for (const [off, col, hgt] of [[0, night ? '#22335c' : '#8fb4d9', 300],
                                  [420, night ? '#2b4068' : '#a9c8e6', 220]]) {
     ctx.fillStyle = col;
-    ctx.beginPath(); ctx.moveTo(-60, base);
-    for (let x = -60; x <= W + 60; x += 30) {
+    ctx.beginPath(); ctx.moveTo(-margin - 60, base);
+    for (let x = -margin - 60; x <= W + margin + 60; x += 30) {
       const wx = x + par + off;
       const y = base - (Math.abs(Math.sin(wx * 0.0021)) * hgt
                         + Math.sin(wx * 0.007) * 26);
       ctx.lineTo(x, y);
     }
-    ctx.lineTo(W + 60, base); ctx.closePath(); ctx.fill();
-    // snowy caps
+    ctx.lineTo(W + margin + 60, base); ctx.closePath(); ctx.fill();
+    // snowy caps, batched into one path
     ctx.fillStyle = night ? 'rgba(220,232,250,.85)' : 'rgba(255,255,255,.95)';
-    for (let x = -60; x <= W + 60; x += 30) {
+    ctx.beginPath();
+    for (let x = -margin - 60; x <= W + margin + 60; x += 30) {
       const wx = x + par + off;
       const y = base - (Math.abs(Math.sin(wx * 0.0021)) * hgt + Math.sin(wx * 0.007) * 26);
       if (y < base - hgt * 0.72) {
-        ctx.beginPath();
         ctx.moveTo(x - 17, y + 20); ctx.lineTo(x, y); ctx.lineTo(x + 17, y + 20);
         ctx.lineTo(x + 6, y + 14); ctx.lineTo(x, y + 21); ctx.lineTo(x - 7, y + 13);
-        ctx.closePath(); ctx.fill();
+        ctx.closePath();
       }
     }
+    ctx.fill();
   }
 }
-function drawPine(x, y, s, dark) {
+function drawMountains() { drawCachedLayer('mountains', 0.25, 340, drawMountainsRaw); }
+
+/* Pine trees are pre-rendered sprites (dark + light), blitted per tree. */
+const pineSprites = {};
+function drawPineRaw(x, y, s, dark) {
   ctx.fillStyle = '#5b3a1e';
   ctx.fillRect(x - 3 * s, y - 16 * s, 6 * s, 16 * s);
   const greens = dark ? ['#173d2a', '#1d4d34', '#256142'] : ['#1e5c3d', '#27754e', '#31915f'];
@@ -1222,23 +1401,37 @@ function drawPine(x, y, s, dark) {
     ctx.closePath(); ctx.fill();
   }
 }
-function drawForest() {
+function drawPine(x, y, s, dark) {
+  const kind = dark ? 'dark' : 'light';
+  if (!pineSprites[kind]) {
+    // logical bounds 56x104 at s=1, rendered at 3x for crisp scaling
+    pineSprites[kind] = makeSprite(56, 104, 3, () => {
+      ctx.translate(28, 104);
+      drawPineRaw(0, 0, 1, dark);
+    });
+  }
+  ctx.drawImage(pineSprites[kind], x - 28 * s, y - 104 * s, 56 * s, 104 * s);
+}
+const forestTrees = Array.from({ length: 46 }, (_, i) => {
+  const r = mulberry(i * 57 + 3);
+  return { wx: i * 96 + r() * 50, dy: r() * 16, s: 0.75 + r() * 0.8 };
+});
+function drawForestRaw(margin) {
   const par = state.camX * 0.55, base = groundBaseY() + 30;
   const night = phaseName() === 'night';
-  for (let i = 0; i < 46; i++) {
-    const r = mulberry(i * 57 + 3);
-    const wx = i * 96 + r() * 50;
-    const x = wx - par % (46 * 96);
-    const xx = ((x % (W + 240)) + W + 240) % (W + 240) - 120;
-    drawPine(xx, base + r() * 16, 0.75 + r() * 0.8, night);
+  const period = W + 240;
+  for (const shift of [-period, 0, period]) {
+    for (const t of forestTrees) {
+      const x = t.wx - par % (46 * 96);
+      const xx = ((x % period) + period) % period - 120 + shift;
+      if (xx < -margin - 80 || xx > W + margin + 80) continue;
+      drawPine(xx, base + t.dy, t.s, night);
+    }
   }
 }
+function drawForest() { drawCachedLayer('forest', 0.55, 300, drawForestRaw); }
 
-function drawCabin(wx) {
-  const x = wx - state.camX, gy = groundY(wx) + 6;
-  if (x < -420 || x > W + 420) return;
-  const night = phaseName() === 'night' || phaseName() === 'dusk';
-  drawShadow(wx, gy, 190, 0.26);
+function drawCabinStatic(x, gy, night) {
   const bw = 300, bh = 168, bx = x - bw / 2, by = gy - bh;
   // stone foundation
   ctx.fillStyle = '#6b7280'; ctx.fillRect(bx - 6, gy - 22, bw + 12, 24);
@@ -1295,21 +1488,8 @@ function drawCabin(wx) {
   ctx.fillStyle = 'rgba(255,255,255,.2)';
   for (let i = 0; i < 5; i++) ctx.fillRect(chx + 3 + (i % 2) * 15, roofY - 26 + i * 17, 13, 8);
   ctx.fillStyle = '#ffffff'; ctx.fillRect(chx - 3, roofY - 40, 40, 9);
-  const tNow = performance.now() * 0.001;
-  for (let i = 0; i < 7; i++) {
-    const p = ((tNow * 0.14 + i / 7) % 1);
-    const sx = chx + 17 + Math.sin(p * 6 + i) * 9 + state.windGust * p * 90;
-    const sy = roofY - 44 - p * 120;
-    ctx.fillStyle = `rgba(235,240,248,${0.34 * (1 - p)})`;
-    ctx.beginPath(); ctx.arc(sx, sy, 7 + p * 22, 0, TAU); ctx.fill();
-  }
   // window with warm light + curtains
   const winX = bx + 42, winY = by + 52;
-  if (night) {
-    const glow = ctx.createRadialGradient(winX + 34, winY + 32, 6, winX + 34, winY + 32, 130);
-    glow.addColorStop(0, 'rgba(255,190,90,.5)'); glow.addColorStop(1, 'rgba(255,190,90,0)');
-    ctx.fillStyle = glow; ctx.fillRect(winX - 100, winY - 90, 270, 250);
-  }
   ctx.fillStyle = '#3f2a16'; ctx.fillRect(winX - 5, winY - 5, 78, 74);
   ctx.fillStyle = night ? '#ffca7a' : '#bfe0f2'; ctx.fillRect(winX, winY, 68, 64);
   ctx.fillStyle = 'rgba(180,60,50,.85)';
@@ -1337,11 +1517,6 @@ function drawCabin(wx) {
     ctx.beginPath();
     ctx.arc(doorX + 31 + Math.cos(a) * 15, doorY + 34 + Math.sin(a) * 15, 3, 0, TAU); ctx.fill();
   }
-  if (night) {
-    const lg = ctx.createRadialGradient(doorX - 22, doorY + 26, 3, doorX - 22, doorY + 26, 76);
-    lg.addColorStop(0, 'rgba(255,200,110,.65)'); lg.addColorStop(1, 'rgba(255,200,110,0)');
-    ctx.fillStyle = lg; ctx.fillRect(doorX - 100, doorY - 50, 160, 160);
-  }
   ctx.fillStyle = '#2c3a4f'; ctx.fillRect(doorX - 29, doorY + 14, 14, 22);
   ctx.fillStyle = night ? '#ffd98a' : '#cfe6f5'; ctx.fillRect(doorX - 26, doorY + 17, 8, 16);
   // firewood stack
@@ -1356,24 +1531,54 @@ function drawCabin(wx) {
   ctx.fillStyle = 'rgba(255,255,255,.9)';
   ctx.beginPath(); ctx.ellipse(bx + bw + 62, gy - 52, 48, 9, 0, 0, TAU); ctx.fill();
 }
+const cabinSprites = {};
+function drawCabin(wx) {
+  const x = wx - state.camX, gy = groundY(wx) + 6;
+  if (x < -420 || x > W + 420) return;
+  const night = phaseName() === 'night' || phaseName() === 'dusk';
+  drawShadow(wx, gy, 190, 0.26);
+  if (night) {   // warm glows (sprite) behind the cabin body
+    drawGlow('warm', x - 74, gy - 84, 135, 125, 0.5);
+    drawGlow('warm', x + 10, gy - 92, 80, 80, 0.6);
+  }
+  const S = Math.min(2, Math.max(1, DPR * VIEW));
+  const key = (night ? 'n' : 'd') + Math.round(S * 20);
+  if (!cabinSprites[key] || sceneryDirty) {
+    cabinSprites[key] = makeSprite(480, 310, S, () => {
+      ctx.translate(215, 300);
+      drawCabinStatic(0, 0, night);
+    });
+  }
+  ctx.drawImage(cabinSprites[key], x - 215, gy - 300, 480, 310);
+  // chimney smoke (animated, cheap circles)
+  const chx = x + 88, roofY = gy - 254;
+  for (let i = 0; i < 7; i++) {
+    const pp = ((state.time * 0.14 + i / 7) % 1);
+    const sx = chx + 17 + Math.sin(pp * 6 + i) * 9 + state.windGust * pp * 90;
+    const sy = roofY - 44 - pp * 120;
+    ctx.fillStyle = `rgba(235,240,248,${0.34 * (1 - pp)})`;
+    ctx.beginPath(); ctx.arc(sx, sy, 7 + pp * 22, 0, TAU); ctx.fill();
+  }
+}
+const decorLights = Array.from({ length: 26 }, (_, i) => {
+  const r = mulberry(i * 41 + 9);
+  const up = 40 + r() * 190;
+  return { up, dx: (r() * 2 - 1) * (up / 230 * 62), col: i % 5, ph: i * 1.7 };
+});
+const DECOR_COLS = ['#e63b2e', '#f59e0b', '#6fd3ff', '#ec4899', '#7ee787'];
 function drawDecorTree(wx) {
   const x = wx - state.camX, gy = groundY(wx) + 4;
   if (x < -160 || x > W + 160) return;
   drawShadow(wx, gy, 90);
   drawPine(x, gy, 2.5, phaseName() === 'night');
-  const cols = ['#e63b2e', '#f59e0b', '#6fd3ff', '#ec4899', '#7ee787'];
-  const t = performance.now() * 0.003;
-  for (let i = 0; i < 26; i++) {
-    const r = mulberry(i * 41 + 9);
-    const yy = gy - 40 - r() * 190;
-    const spread = (gy - yy) / 230 * 62;
-    const xx = x + (r() * 2 - 1) * spread;
-    const tw = 0.55 + 0.45 * Math.sin(t + i * 1.7);
-    ctx.fillStyle = cols[i % cols.length];
-    ctx.globalAlpha = phaseName() === 'day' ? 0.75 : tw;
-    ctx.beginPath(); ctx.arc(xx, yy, 4.2, 0, TAU); ctx.fill();
-    ctx.globalAlpha = 1;
+  const t = state.time * 3, day = phaseName() === 'day';
+  for (const L of decorLights) {
+    const tw = 0.55 + 0.45 * Math.sin(t + L.ph);
+    ctx.fillStyle = DECOR_COLS[L.col];
+    ctx.globalAlpha = day ? 0.75 : tw;
+    ctx.beginPath(); ctx.arc(x + L.dx, gy - L.up, 4.2, 0, TAU); ctx.fill();
   }
+  ctx.globalAlpha = 1;
   ctx.fillStyle = '#ffd166';
   ctx.save(); ctx.translate(x, gy - 252);
   ctx.beginPath();
@@ -1387,18 +1592,12 @@ function drawLamp(wx) {
   const x = wx - state.camX, gy = groundY(wx) + 4;
   if (x < -140 || x > W + 140) return;
   const night = phaseName() === 'night' || phaseName() === 'dusk';
+  if (night) {
+    drawGlow('warm', x, gy - 128, 125, 125, 0.75);
+    drawGlow('warm', x, gy + 10, 105, 24, 0.4);   // warm pool on snow
+  }
   ctx.fillStyle = '#2c3a4f'; ctx.fillRect(x - 3, gy - 138, 6, 138);
   ctx.fillRect(x - 13, gy - 152, 26, 8);
-  if (night) {
-    const g = ctx.createRadialGradient(x, gy - 128, 4, x, gy - 128, 120);
-    g.addColorStop(0, 'rgba(255,214,140,.75)'); g.addColorStop(1, 'rgba(255,214,140,0)');
-    ctx.fillStyle = g; ctx.fillRect(x - 125, gy - 250, 250, 250);
-    // warm pool reflected on snow
-    const pool = ctx.createRadialGradient(x, gy + 8, 4, x, gy + 8, 105);
-    pool.addColorStop(0, 'rgba(255,200,110,.4)'); pool.addColorStop(1, 'rgba(255,200,110,0)');
-    ctx.fillStyle = pool;
-    ctx.beginPath(); ctx.ellipse(x, gy + 10, 105, 22, 0, 0, TAU); ctx.fill();
-  }
   ctx.fillStyle = night ? '#ffe1a0' : '#d7ecf8';
   ctx.beginPath(); ctx.arc(x, gy - 128, 11, 0, TAU); ctx.fill();
   ctx.fillStyle = '#fff';
@@ -1406,63 +1605,88 @@ function drawLamp(wx) {
 }
 function drawFence() {
   const night = phaseName() === 'night';
+  // batched: one path for wood, one for snow caps
   ctx.fillStyle = night ? '#4a3826' : '#7c5a36';
+  ctx.beginPath();
+  const caps = [];
   for (let wx = 120; wx < WORLD_W; wx += 92) {
     if (wx > 380 && wx < 900) continue;           // cabin clearing
     const x = wx - state.camX;
     if (x < -60 || x > W + 60) continue;
     const gy = groundY(wx) + 8;
-    ctx.fillRect(x - 4, gy - 52, 8, 54);
-    ctx.fillRect(x - 4, gy - 46, 92, 7);
-    ctx.fillRect(x - 4, gy - 26, 92, 7);
-    ctx.fillStyle = 'rgba(255,255,255,.9)';
-    ctx.fillRect(x - 5, gy - 56, 10, 6);
-    ctx.fillStyle = night ? '#4a3826' : '#7c5a36';
+    ctx.rect(x - 4, gy - 52, 8, 54);
+    ctx.rect(x - 4, gy - 46, 92, 7);
+    ctx.rect(x - 4, gy - 26, 92, 7);
+    caps.push(x, gy);
   }
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.9)';
+  ctx.beginPath();
+  for (let i = 0; i < caps.length; i += 2) ctx.rect(caps[i] - 5, caps[i + 1] - 56, 10, 6);
+  ctx.fill();
 }
+const sparklePts = Array.from({ length: 90 }, (_, i) => {
+  const r = mulberry(i * 97 + 13);
+  return { wx: r() * WORLD_W, dy: 4 + r() * 60, ph: i * 2.3 };
+});
+let groundGradCache = { key: '', grad: null };
 function drawGround() {
-  const night = phaseName() === 'night', wm = weatherMix(), sun = sunInfo();
+  const phase = phaseName(), night = phase === 'night';
+  const wm = weatherMix(), sun = sunInfo();
   ctx.beginPath(); ctx.moveTo(-4, H + 4);
-  for (let sx = -4; sx <= W + 8; sx += 8) ctx.lineTo(sx, groundY(sx + state.camX));
+  for (let sx = -4; sx <= W + 16; sx += 16) ctx.lineTo(sx, groundY(sx + state.camX));
   ctx.lineTo(W + 4, H + 4); ctx.closePath();
-  const g = ctx.createLinearGradient(0, groundBaseY() - 60, 0, H);
-  if (night) { g.addColorStop(0, '#c9d7f2'); g.addColorStop(1, '#7e97c4'); }
-  else if (phaseName() === 'dusk' || phaseName() === 'sunrise') {
-    g.addColorStop(0, '#fdf0e2'); g.addColorStop(1, '#c8b8d4');
-  } else { g.addColorStop(0, '#ffffff'); g.addColorStop(1, '#cfe0f2'); }
-  ctx.fillStyle = g; ctx.fill();
+  const gKey = phase + '|' + Math.round(H) + '|' + (SHORT ? 1 : 0);
+  if (groundGradCache.key !== gKey) {
+    const g = ctx.createLinearGradient(0, groundBaseY() - 60, 0, H);
+    if (night) { g.addColorStop(0, '#c9d7f2'); g.addColorStop(1, '#7e97c4'); }
+    else if (phase === 'dusk' || phase === 'sunrise') {
+      g.addColorStop(0, '#fdf0e2'); g.addColorStop(1, '#c8b8d4');
+    } else { g.addColorStop(0, '#ffffff'); g.addColorStop(1, '#cfe0f2'); }
+    groundGradCache = { key: gKey, grad: g };
+  }
+  ctx.fillStyle = groundGradCache.grad; ctx.fill();
   // specular glitter path under sun/moon (clear weather only)
   if (wm.direct > 0.35) {
     const lx = W * (0.5 - sun.azim * 0.38);
-    const grad = ctx.createRadialGradient(lx, groundBaseY() + 30, 10, lx, groundBaseY() + 30, 340);
-    grad.addColorStop(0, `rgba(255,250,225,${0.4 * wm.direct})`);
-    grad.addColorStop(1, 'rgba(255,250,225,0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath(); ctx.ellipse(lx, groundBaseY() + 44, 340, 74, 0, 0, TAU); ctx.fill();
-    // crystal sparkles
-    const t = performance.now() * 0.004;
-    for (let i = 0; i < 90; i++) {
-      const r = mulberry(i * 97 + 13);
-      const wx = r() * WORLD_W, sx = wx - state.camX;
-      if (sx < 0 || sx > W) continue;
-      const sy = groundY(wx) + 4 + r() * 60;
-      const tw = Math.sin(t + i * 2.3);
-      if (tw > 0.86) {
-        ctx.fillStyle = `rgba(255,255,255,${(tw - 0.86) * 6 * wm.direct})`;
-        ctx.beginPath(); ctx.arc(sx, sy, 1.8, 0, TAU); ctx.fill();
+    drawGlow('sun', lx, groundBaseY() + 44, 340, 76, 0.4 * wm.direct);
+    // crystal sparkles (precomputed positions, count scales with quality)
+    if (QUALITY.sparkles > 0) {
+      const t = state.time * 4;
+      ctx.fillStyle = `rgba(255,255,255,${0.85 * wm.direct})`;
+      ctx.beginPath();
+      for (let i = 0; i < QUALITY.sparkles; i++) {
+        const sp = sparklePts[i], sx = sp.wx - state.camX;
+        if (sx < 0 || sx > W) continue;
+        if (Math.sin(t + sp.ph) > 0.86) {
+          const sy = groundY(sp.wx) + sp.dy;
+          ctx.moveTo(sx + 1.8, sy);
+          ctx.arc(sx, sy, 1.8, 0, TAU);
+        }
       }
+      ctx.fill();
     }
   }
   // warm cabin light pool
-  if (phaseName() === 'night' || phaseName() === 'dusk') {
+  if (phase === 'night' || phase === 'dusk') {
     const cx = 640 - state.camX;
-    const pool = ctx.createRadialGradient(cx, groundY(640) + 12, 6, cx, groundY(640) + 12, 260);
-    pool.addColorStop(0, 'rgba(255,190,100,.32)'); pool.addColorStop(1, 'rgba(255,190,100,0)');
-    ctx.fillStyle = pool;
-    ctx.beginPath(); ctx.ellipse(cx, groundY(640) + 14, 260, 44, 0, 0, TAU); ctx.fill();
+    if (cx > -300 && cx < W + 300)
+      drawGlow('warm', cx, groundY(640) + 14, 260, 46, 0.32);
   }
 }
 
+const textWidthCache = new Map();
+function textWidth(text, font) {
+  const key = font + '|' + text;
+  let w = textWidthCache.get(key);
+  if (w === undefined) {
+    if (textWidthCache.size > 200) textWidthCache.clear();
+    ctx.font = font;
+    w = ctx.measureText(text).width;
+    textWidthCache.set(key, w);
+  }
+  return w;
+}
 function drawCharacter(c, isMe) {
   const x = c.x - state.camX, gy = groundY(c.x);
   if (x < -110 || x > W + 110) return;
@@ -1470,7 +1694,7 @@ function drawCharacter(c, isMe) {
   const pose = c.pose || 'idle', facing = c.facing || 1;
   const walking = pose === 'walk' || pose === 'carrywalk';
   const wp = c.walkPhase || 0;
-  let bob = walking ? Math.abs(Math.sin(wp)) * 4 : Math.sin(performance.now() * 0.002 + c.x) * 1.2;
+  let bob = walking ? Math.abs(Math.sin(wp)) * 4 : Math.sin(state.time * 2 + c.x) * 1.2;
   let crouch = pose === 'crouch' ? 26 : 0;
   let lean = walking ? facing * 0.08 : 0;
   let jumpY = 0, spin = 0, shakeX = 0;
@@ -1522,7 +1746,7 @@ function drawCharacter(c, isMe) {
   ctx.fillRect(-2, shoulderY - 2, 4, hipY - shoulderY + 8);
   // arms by pose
   ctx.strokeStyle = av.coat || '#1d8fe0'; ctx.lineWidth = 10;
-  const armSwing = walking ? Math.sin(wp) * 15 : Math.sin(performance.now() * 0.002 + c.x) * 3;
+  const armSwing = walking ? Math.sin(wp) * 15 : Math.sin(state.time * 2 + c.x) * 3;
   let handF, handB;
   if (pose === 'crouch') { handF = [30, -26]; handB = [18, -18]; }
   else if (pose === 'carry' || pose === 'carrywalk') {
@@ -1538,7 +1762,7 @@ function drawCharacter(c, isMe) {
     handF = [Math.cos(a) * 34, shoulderY + 8 + Math.sin(a) * 34];
     handB = [-16, shoulderY + 26];
   } else if (pose === 'brush' || c.react === 'wave' && c.reactT > 0) {
-    const w = Math.sin(performance.now() * 0.018) * 13;
+    const w = Math.sin(state.time * 18) * 13;
     handF = [22 + w, shoulderY - 22]; handB = [-15, shoulderY + 26];
   } else { handF = [armSwing + 8, shoulderY + 34]; handB = [-armSwing - 8, shoulderY + 34]; }
   for (const [hx, hy] of [handB, handF]) {
@@ -1550,7 +1774,7 @@ function drawCharacter(c, isMe) {
   // scarf
   ctx.fillStyle = av.scarf || '#e63b2e';
   ctx.beginPath(); ctx.ellipse(0, shoulderY - 2, 16, 7.5, 0, 0, TAU); ctx.fill();
-  const scarfWave = Math.sin(performance.now() * 0.004 + c.x) * 4 - state.windGust * 9;
+  const scarfWave = Math.sin(state.time * 4 + c.x) * 4 - state.windGust * 9;
   ctx.beginPath();
   ctx.moveTo(-12, shoulderY + 2);
   ctx.quadraticCurveTo(-20 + scarfWave, shoulderY + 22, -15 + scarfWave, shoulderY + 36);
@@ -1644,14 +1868,14 @@ function drawCharacter(c, isMe) {
   // name tag + bubble (screen space, unflipped)
   if (!isMe && c.name) {
     ctx.font = '600 13px Fredoka, sans-serif'; ctx.textAlign = 'center';
-    const wdt = ctx.measureText(c.name).width + 18;
+    const wdt = textWidth(c.name, ctx.font) + 18;
     ctx.fillStyle = 'rgba(13,24,43,.66)';
     ctx.beginPath(); ctx.roundRect(x - wdt / 2, gy - 168 - jumpY, wdt, 21, 10); ctx.fill();
     ctx.fillStyle = '#fff'; ctx.fillText(c.name, x, gy - 153 - jumpY);
   }
   if (c.bubbleT > 0 && c.bubble) {
     ctx.font = '700 15px Fredoka, sans-serif'; ctx.textAlign = 'center';
-    const wdt = ctx.measureText(c.bubble).width + 22;
+    const wdt = textWidth(c.bubble, ctx.font) + 22;
     const by = gy - 196 - jumpY;
     ctx.fillStyle = 'rgba(255,255,255,.95)';
     ctx.beginPath(); ctx.roundRect(x - wdt / 2, by, wdt, 27, 13); ctx.fill();
@@ -1678,7 +1902,7 @@ function drawSnowman(s) {
   // stick arms (wave sometimes)
   ctx.strokeStyle = '#6b4423'; ctx.lineWidth = 5; ctx.lineCap = 'round';
   const mid = centres[Math.max(0, centres.length - 2)] || top;
-  const waveA = s.wave > 0 ? Math.sin(performance.now() * 0.02) * 0.55 : 0;
+  const waveA = s.wave > 0 ? Math.sin(state.time * 20) * 0.55 : 0;
   for (const side of [-1, 1]) {
     const sx = mid.x + side * mid.r * 0.82, sy = mid.y - 4;
     const ex = sx + side * 44, ey = sy - 26 + (side > 0 ? waveA * 30 : 0);
@@ -1763,7 +1987,7 @@ function drawSnowman(s) {
   }
   // snow load cap + warning wobble
   if (s.snowLoad > 0.06) {
-    const wob = s.snowLoad > 0.72 ? Math.sin(performance.now() * 0.03) * 2.4 : 0;
+    const wob = s.snowLoad > 0.72 ? Math.sin(state.time * 30) * 2.4 : 0;
     ctx.fillStyle = 'rgba(255,255,255,.95)';
     ctx.beginPath();
     ctx.ellipse(top.x + wob, top.y - top.r * 0.82, top.r * (0.4 + s.snowLoad * 0.55),
@@ -1782,7 +2006,7 @@ function drawPile(p) {
   const rnd = mulberry(p.seed);
   for (let i = 0; i < 5; i++) {
     const ox = (rnd() - 0.5) * p.w * 0.8, rr = p.h * (0.55 + rnd() * 0.6);
-    snowBallFill(x + ox, gy - rr * 0.34, rr, p.seed + i * 31, 0, 0.5);
+    snowBallFill(x + ox, gy - rr * 0.34, rr, p.seed + i * 31, 0, 0.5, true);
   }
   if (p.accessory === 'tophat') {
     ctx.save(); ctx.translate(x + p.w * 0.22, gy - p.h * 0.5); ctx.rotate(0.7);
@@ -1826,13 +2050,15 @@ function render() {
 
   // stack landing ring (cursor stack position, or Stack mode button)
   const stackPos = (state.mode !== 'menu' && player.carry) ? inStackPosition() : null;
-  if (state.mode !== 'menu' && player.carry && (stackPos || actionMode === 'stack')) {
-    const t = stackPos || stackTarget();
+  const modeTarget = (!stackPos && actionMode === 'stack') ? stackTarget() : null;
+  if (state.mode !== 'menu' && player.carry &&
+      (stackPos || (modeTarget && Math.abs(player.x - modeTarget.x) <= STACK_REACH))) {
+    const t = stackPos || modeTarget;
     const rx = t.x - state.camX;
     let ry = groundY(t.x);
     if (t.kind === 'snowman') ry -= snowmanHeight(t.s);
     else if (t.kind === 'base') ry -= t.b.r * 1.55;
-    const pulse = 1 + Math.sin(performance.now() * 0.006) * 0.1;
+    const pulse = 1 + Math.sin(state.time * 6) * 0.1;
     ctx.strokeStyle = 'rgba(126,231,135,.95)'; ctx.lineWidth = 4;
     ctx.setLineDash([10, 8]);
     ctx.beginPath();
@@ -1850,28 +2076,30 @@ function render() {
   if (state.mode !== 'menu' && player.carry && !stackPos &&
       (player.aiming || actionMode === 'throw')) {
     const { vx, vy, handX, handY } = throwVelocity();
-    let px = handX, py = handY, pvx = vx, pvy = vy;
-    for (let i = 0; i < 42; i++) {
-      const step = 0.045;
-      pvy += 1500 * step; px += pvx * step; py += pvy * step;
-      if (py > groundY(px)) break;
-      if (i % 2 === 0) {
-        const sx = px - state.camX;
-        ctx.globalAlpha = 1 - i / 52;
-        // black dotted line, clearly visible against the snow
-        // (thin white halo keeps it readable against a dark sky)
-        ctx.fillStyle = 'rgba(255,255,255,.85)';
-        ctx.beginPath(); ctx.arc(sx, py, 6.4 - i * 0.07, 0, TAU); ctx.fill();
-        ctx.fillStyle = '#000000';
-        ctx.beginPath(); ctx.arc(sx, py, 4.6 - i * 0.05, 0, TAU); ctx.fill();
+    // black dotted line, clearly visible against the snow (thin white
+    // halo keeps it readable against a dark sky); batched into 2 fills
+    for (let pass = 0; pass < 2; pass++) {
+      let px = handX, py = handY, pvx = vx, pvy = vy;
+      ctx.fillStyle = pass === 0 ? 'rgba(255,255,255,.85)' : '#000000';
+      ctx.beginPath();
+      for (let i = 0; i < 42; i++) {
+        const step = 0.045;
+        pvy += 1500 * step; px += pvx * step; py += pvy * step;
+        if (py > groundY(px)) break;
+        if (i % 2 === 0) {
+          const sx = px - state.camX;
+          const r = pass === 0 ? 6.4 - i * 0.07 : 4.6 - i * 0.05;
+          ctx.moveTo(sx + r, py);
+          ctx.arc(sx, py, r, 0, TAU);
+        }
       }
+      ctx.fill();
     }
-    ctx.globalAlpha = 1;
     // target ring at the cursor while aiming
     if (player.aiming) {
       const tx = pointer.worldX - state.camX;
       const ty = Math.min(pointer.y, groundY(pointer.worldX) - 6);
-      const pulse = 1 + Math.sin(performance.now() * 0.01) * 0.15;
+      const pulse = 1 + Math.sin(state.time * 10) * 0.15;
       ctx.strokeStyle = 'rgba(0,0,0,.95)'; ctx.lineWidth = 3.5;
       ctx.beginPath(); ctx.arc(tx, ty, 13 * pulse, 0, TAU); ctx.stroke();
       ctx.beginPath(); ctx.arc(tx, ty, 3, 0, TAU);
@@ -1880,7 +2108,7 @@ function render() {
   }
 
   // characters behind held balls, then balls, then chunk particles
-  for (const p of Object.values(remotePlayers)) drawCharacter(p, false);
+  for (const p of getRemote()) drawCharacter(p, false);
   for (const bot of bots) drawCharacter(bot, false);
   if (state.mode !== 'menu') drawCharacter(player, true);
 
@@ -1891,37 +2119,59 @@ function render() {
     snowBallFill(x, b.y, b.r, b.seed, b.squash || 0);
   }
   for (const c of chunks) {
-    snowBallFill(c.x - state.camX, c.y, c.r, c.seed, 0, 0.9);
+    const sx = c.x - state.camX;
+    if (sx < -40 || sx > W + 40) continue;
+    snowBallFill(sx, c.y, c.r, c.seed, 0, 0.9, true);
   }
 
-  // falling snow (streaks in blizzard)
+  // falling snow (streaks in blizzard) — one batched path
   const wm = weatherMix();
-  ctx.strokeStyle = 'rgba(255,255,255,.85)';
-  ctx.fillStyle = 'rgba(255,255,255,.92)';
-  for (const f of flakes) {
-    const sx = f.x - state.camX;
-    if (sx < -30 || sx > W + 30) continue;
-    if (wm.wind > 0.55) {
-      ctx.lineWidth = f.r * 0.9;
-      ctx.beginPath();
+  if (wm.wind > 0.55) {
+    ctx.strokeStyle = 'rgba(255,255,255,.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    const dx = state.windGust * 26, dy = 13 + wm.snow * 8;
+    for (const f of flakes) {
+      const sx = f.x - state.camX;
+      if (sx < -30 || sx > W + 30) continue;
       ctx.moveTo(sx, f.y);
-      ctx.lineTo(sx - state.windGust * 26, f.y - 13 - wm.snow * 8);
-      ctx.stroke();
-    } else {
-      ctx.beginPath(); ctx.arc(sx, f.y, f.r, 0, TAU); ctx.fill();
+      ctx.lineTo(sx - dx, f.y - dy);
     }
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = 'rgba(255,255,255,.92)';
+    ctx.beginPath();
+    for (const f of flakes) {
+      const sx = f.x - state.camX;
+      if (sx < -30 || sx > W + 30) continue;
+      ctx.moveTo(sx + f.r, f.y);
+      ctx.arc(sx, f.y, f.r, 0, TAU);
+    }
+    ctx.fill();
   }
-  // fog
+  // fog (cached gradient, alpha via globalAlpha)
   if (wm.fog > 0.08) {
-    const fogG = ctx.createLinearGradient(0, H * 0.35, 0, H);
-    fogG.addColorStop(0, 'rgba(225,235,245,0)');
-    fogG.addColorStop(1, `rgba(225,235,245,${wm.fog * 0.55})`);
-    ctx.fillStyle = fogG; ctx.fillRect(0, 0, W, H);
+    if (!render.fogGrad || render.fogH !== Math.round(H)) {
+      render.fogH = Math.round(H);
+      render.fogGrad = ctx.createLinearGradient(0, H * 0.35, 0, H);
+      render.fogGrad.addColorStop(0, 'rgba(225,235,245,0)');
+      render.fogGrad.addColorStop(1, 'rgba(225,235,245,1)');
+    }
+    ctx.globalAlpha = wm.fog * 0.55;
+    ctx.fillStyle = render.fogGrad; ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = 1;
   }
-  // gentle vignette for eye comfort
-  const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.42, W / 2, H / 2, Math.max(W, H) * 0.78);
-  vg.addColorStop(0, 'rgba(10,18,36,0)'); vg.addColorStop(1, 'rgba(10,18,36,.28)');
-  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  // gentle vignette for eye comfort (cached gradient)
+  const vKey = Math.round(W) + 'x' + Math.round(H);
+  if (render.vigKey !== vKey) {
+    render.vigKey = vKey;
+    render.vigGrad = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.42,
+                                              W / 2, H / 2, Math.max(W, H) * 0.78);
+    render.vigGrad.addColorStop(0, 'rgba(10,18,36,0)');
+    render.vigGrad.addColorStop(1, 'rgba(10,18,36,.28)');
+  }
+  ctx.fillStyle = render.vigGrad; ctx.fillRect(0, 0, W, H);
+  sceneryDirty = false;
 }
 
 /* ---------- UI wiring ---------- */
@@ -1935,7 +2185,7 @@ function showGame() {
 }
 function resetWorld() {
   balls = []; snowmen = []; piles = []; chunks = []; bots = [];
-  remotePlayers = {}; player.carry = null; player.rolling = null; player.action = null;
+  remotePlayers = {}; remoteDirty = true; player.carry = null; player.rolling = null; player.action = null;
   snowDepth.fill(26); state.score = 0; state.combo = 0;
   $('scoreChip').textContent = '⭐ 0';
   // a starter base ball and one ambient snowman
@@ -1994,7 +2244,7 @@ $('btnJoin').onclick = () => {
 $('btnStrangers').onclick = () => startMulti({ mode: 'strangers' });
 $('btnMenu').onclick = () => {
   if (ws) { ws.close(); ws = null; }
-  state.mode = 'menu'; bots = []; remotePlayers = {};
+  state.mode = 'menu'; bots = []; remotePlayers = {}; remoteDirty = true;
   $('hud').classList.add('hidden'); $('actionBar').classList.add('hidden');
   $('menuHome').classList.remove('hidden');
 };
@@ -2147,13 +2397,53 @@ buildPickers();
 resetWorld();
 state.mode = 'menu';
 
+/* ---------- fullscreen (phone-friendly) ---------- */
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+    } else if (document.documentElement.requestFullscreen) {
+      await document.documentElement.requestFullscreen();
+      // landscape lock where the browser allows it (Android Chrome etc.)
+      if (screen.orientation && screen.orientation.lock) {
+        try { await screen.orientation.lock('landscape'); } catch (e) { /* not allowed */ }
+      }
+    } else {
+      toast('📱 Fullscreen not supported here — rotate to landscape, or Add to Home Screen');
+    }
+  } catch (e) {
+    toast('📱 Fullscreen not available — rotate your phone to landscape');
+  }
+}
+$('btnFullscreen').onclick = toggleFullscreen;
+$('btnFullscreenHome').onclick = toggleFullscreen;
+
 /* ---------- main loop ---------- */
-let lastT = performance.now();
+let lastT = performance.now(), menuFrame = 0;
 function frame(now) {
-  const dt = Math.min(0.05, (now - lastT) / 1000);
+  const rawMs = now - lastT;
+  const dt = Math.min(0.05, rawMs / 1000);
   lastT = now;
+  // adaptive quality from real frame time (EMA + hysteresis)
+  if (rawMs > 0 && rawMs < 250) {
+    QUALITY.ema = QUALITY.ema * 0.95 + rawMs * 0.05;
+    QUALITY.coolT -= dt;
+    if (QUALITY.ema > 20 && QUALITY.level < 2 && QUALITY.coolT <= 0) {
+      applyQuality(QUALITY.level + 1);
+      QUALITY.coolT = 4; QUALITY.goodT = 0;
+    } else if (QUALITY.ema < 11.5 && QUALITY.level > 0 && QUALITY.coolT <= 0) {
+      QUALITY.goodT += dt;
+      if (QUALITY.goodT > 5) {
+        applyQuality(QUALITY.level - 1);
+        QUALITY.coolT = 4; QUALITY.goodT = 0;
+      }
+    } else QUALITY.goodT = 0;
+  }
   update(dt);
-  render();
+  // Portrait phones show the rotate prompt — skip rendering under it.
+  // Menu backdrop renders at half rate; gameplay always full rate.
+  const portraitPrompt = PORTRAIT && window.innerWidth <= 820;
+  if (!portraitPrompt && (state.mode !== 'menu' || (menuFrame++ & 1) === 0)) render();
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);

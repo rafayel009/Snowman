@@ -4,6 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Snowman ❄️</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="apple-touch-icon" href="/static/favicon.svg">
 <script src="https://cdn.tailwindcss.com"></script>
 <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
@@ -45,7 +47,6 @@
     background: linear-gradient(180deg, rgba(23,38,63,.92), rgba(13,24,43,.94));
     border: 3px solid rgba(255,255,255,.18); border-radius: 1.6rem;
     box-shadow: 0 24px 60px rgba(0,0,0,.55), inset 0 2px 0 rgba(255,255,255,.15);
-    backdrop-filter: blur(6px);
   }
   .gin {
     background: rgba(0,0,0,.35); border: 2px solid rgba(255,255,255,.2);
@@ -56,7 +57,7 @@
   .hud-pill {
     background: rgba(13,24,43,.72); border:2px solid rgba(255,255,255,.2);
     border-radius: 9999px; color:#fff; font-weight:600;
-    box-shadow: 0 4px 0 rgba(0,0,0,.3); backdrop-filter: blur(4px);
+    box-shadow: 0 4px 0 rgba(0,0,0,.3);
   }
   #toast { transition: opacity .4s, transform .4s; }
   html, body { height: 100dvh; }
@@ -72,6 +73,26 @@
     #toast { top: 3.6rem; max-width: 92vw; text-align: center; }
     .panel { max-height: 96dvh; overflow-y: auto; }
     #avatarPreview { width: 84px; height: 98px; }
+  }
+  /* Landscape phones: buttons on BOTH sides (thumbs), centre stays clear */
+  @media (orientation: landscape) and (max-height: 600px) {
+    #btnLeft, #btnRight {
+      position: fixed; top: 50%; transform: translateY(-50%);
+      display: flex; flex-direction: column; gap: .55rem; z-index: 25;
+    }
+    #btnLeft  { left: max(.45rem, env(safe-area-inset-left)); }
+    #btnRight { right: max(.45rem, env(safe-area-inset-right)); align-items: stretch; }
+    #btnLeft .gbtn, #btnRight .gbtn {
+      min-width: 4.4rem; min-height: 3.4rem; padding: .5rem .55rem;
+      font-size: .95rem; border-radius: 1rem; opacity: .94;
+    }
+    #btnAction { min-height: 4.2rem; font-size: 1.15rem !important; }
+    #hint {
+      position: fixed; top: 3.4rem; left: 50%; transform: translateX(-50%);
+      max-width: 62vw; z-index: 24;
+    }
+    #actionBar { pointer-events: none; }
+    #btnLeft, #btnRight { pointer-events: auto; }
   }
   /* Portrait phones: landscape-only game, friendly rotate prompt */
   #rotatePrompt { display: none; }
@@ -112,6 +133,7 @@
       <button id="btnMenu" class="gbtn gbtn-dark px-4 py-2 text-sm">🏠 Menu</button>
       <button id="btnSound" class="gbtn gbtn-dark px-3 py-2 text-sm">🔊</button>
       <button id="btnHelp" class="gbtn gbtn-dark px-3 py-2 text-sm">?</button>
+      <button id="btnFullscreen" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Fullscreen">⛶</button>
     </div>
     <div class="flex flex-col items-end gap-2">
       <div id="roomChip" class="hud-pill px-4 py-1.5 text-sm hidden"></div>
@@ -128,13 +150,15 @@
   <div class="flex flex-col items-center gap-2 pb-3 px-3">
     <div id="hint" class="hud-pill px-4 py-1 text-xs sm:text-sm text-center"></div>
     <div class="flex items-end justify-center gap-2 sm:gap-3 flex-wrap">
-      <div class="flex rounded-2xl p-1 gap-1" style="background:rgba(13,24,43,.72);box-shadow:inset 0 3px 8px rgba(0,0,0,.5)">
+      <div id="btnLeft" class="flex rounded-2xl p-1 gap-1" style="background:rgba(13,24,43,.72);box-shadow:inset 0 3px 8px rgba(0,0,0,.5)">
         <button id="modeThrow" class="gbtn gbtn-red px-4 sm:px-6 py-3 text-base sm:text-lg">🎯 Throw</button>
         <button id="modeStack" class="gbtn gbtn-ice px-4 sm:px-6 py-3 text-base sm:text-lg">⛄ Stack</button>
       </div>
-      <button id="btnAction" class="gbtn gbtn-green px-7 sm:px-10 py-4 text-xl sm:text-2xl">Throw!</button>
-      <button id="btnPick" class="gbtn gbtn-amber px-4 sm:px-5 py-3 text-base">✋ Pick up</button>
-      <button id="btnDrop" class="gbtn gbtn-dark px-4 sm:px-5 py-3 text-base">⬇ Drop</button>
+      <div id="btnRight" class="flex items-end gap-2 sm:gap-3">
+        <button id="btnAction" class="gbtn gbtn-green px-7 sm:px-10 py-4 text-xl sm:text-2xl">Throw!</button>
+        <button id="btnPick" class="gbtn gbtn-amber px-4 sm:px-5 py-3 text-base">✋ Pick up</button>
+        <button id="btnDrop" class="gbtn gbtn-dark px-4 sm:px-5 py-3 text-base">⬇ Drop</button>
+      </div>
     </div>
   </div>
 </div>
@@ -147,7 +171,8 @@
     <p class="text-sky-200 mt-2 mb-6">Collect snow, roll balls, build snowmen,<br>snowball-fight your friends!</p>
     <button id="btnSolo" class="gbtn gbtn-red w-full py-4 text-2xl mb-3">▶ PLAY SOLO</button>
     <button id="btnMulti" class="gbtn gbtn-ice w-full py-4 text-2xl">👥 MULTIPLAYER</button>
-    <p class="text-xs text-sky-300/80 mt-5">Drag ground snow to roll a ball • Raise cursor to stack, hold &amp; release to throw</p>
+    <button id="btnFullscreenHome" class="gbtn gbtn-dark w-full py-3 text-lg mt-3">⛶ Fullscreen (phone)</button>
+    <p class="text-xs text-sky-300/80 mt-5">Drag ground snow to roll a ball • Holding a ball you stop: click near a snowman to stack, far hold &amp; release to throw</p>
   </div>
 </div>
 
@@ -188,11 +213,12 @@
     <ul class="space-y-2 text-sky-100 text-[15px] leading-snug">
       <li>🖱️ Cursor / touch moves your character and aims.</li>
       <li>❄️ Press into the <b>ground snow</b> and drag to roll a ball — it grows by collecting snow and leaves a trench. Clicking the sky just pans the camera.</li>
-      <li>🖐️ <b>Cursor controls:</b> while holding a ball, raise your cursor and your hand rises with it (only a little above your head). Move the ball over a snowman and <b>release to stack</b> — your hand stretches up to the snowman's top. Or <b>hold, aim at a target, and release to throw</b>.</li>
-      <li>🎯 <b>Throw / Stack buttons</b> still work too: aim with the dotted arc and press <b>Throw!</b>, or use the glowing ring and press <b>Stack it!</b> 2 balls = earmuff snowman, 3 = top-hat snowman!</li>
+      <li>🖐️ <b>Cursor controls:</b> picking up a ball makes your character <b>stop — no walking while holding a ball</b>. Raise your cursor and your hand rises with it (only a little above your head). <b>Near a snowman/base ball, just click it to stack</b> — no button needed, your hand stretches up to the snowman's top. <b>Far away, hold, aim with the black dotted line, and release to throw.</b></li>
+      <li>🎯 <b>Throw / Stack buttons</b> still work too: aim with the dotted arc and press <b>Throw!</b>, or near a snowman press <b>Stack it!</b> (clicking the snowman works too) 2 balls = earmuff snowman, 3 = top-hat snowman!</li>
       <li>🧹 Snow piles up on snowmen — brush it off with your cursor or they collapse into a snow pile.</li>
       <li>🌦️ Weather and day/night change on their own. Watch the snow sparkle!</li>
       <li>⌨️ Space = action, T = throw mode, B = stack mode, X = drop.</li>
+      <li>📱 <b>Phone:</b> tap ⛶ for fullscreen landscape. Buttons sit on both sides for your thumbs — left = Throw/Stack mode, right = action / pick up / drop. Click/touch controls still work in the middle.</li>
     </ul>
     <button id="btnHelpClose" class="gbtn gbtn-green w-full py-3 mt-5 text-lg">Got it!</button>
   </div>

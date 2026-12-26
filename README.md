@@ -66,19 +66,29 @@ Example (Render): create a Web Service from this folder, build command
 
 - **Cursor / touch** moves your character and aims. Drag on the ground snow
   to roll and grow a snowball (it leaves a trench); drag the sky to pan.
-- **Cursor stack / throw:** while holding a ball, raising the cursor
-  raises your hand (capped a little above your head). Move the ball over
-  a snowman and release to stack it — near a snowman your hand stretches
-  up to its top so the next ball can be placed. Hold, aim at a target,
-  and release to throw. Releasing low beside yourself drops the ball.
+- **Cursor stack / throw:** picking up a ball makes your character stop —
+  no walking while holding a ball. Raising the cursor raises your hand
+  (capped a little above your head). **Near a snowman/base ball, just
+  click it to stack** — no button needed; your hand stretches up to the
+  snowman's top so the next ball can be placed. **Far from it, hold, aim
+  with the black dotted line, and release to throw.** Releasing low beside
+  yourself drops the ball. Walking (empty hands) is slower and eased.
 - **Throw / Stack** mode buttons + the big action button still work as a
   backup; **Drop** and **Pick up** buttons too. Keyboard: `Space`
   action, `T` throw mode, `B` stack mode, `X` drop.
 - Brush snow off snowmen with your cursor before the load breaks them!
 - **Phones:** gameplay is landscape-only — portrait phones show a
-  friendly rotate-your-phone prompt. In landscape the view zooms out
-  slightly on narrow screens and the HUD/buttons compact automatically
-  so the ground stays clear.
+  friendly rotate-your-phone prompt. Tap **⛶ Fullscreen** (home screen
+  or HUD) for fullscreen landscape where the browser supports it. In
+  landscape the buttons sit on **both sides** for your thumbs (left:
+  Throw/Stack mode; right: action / pick up / drop), the centre stays
+  clear for touch controls, and the view zooms out slightly on narrow
+  screens.
+- **Performance:** the game auto-tunes quality to your device — if
+  frames run long it lowers the pixel-ratio cap and particle counts,
+  and restores them when there is headroom. Scenery (mountains, forest,
+  cabin, pines, balls) is pre-rendered to sprites, and multiplayer sync
+  is throttled/batched.
 
 ## Project layout
 
@@ -88,7 +98,8 @@ snowy-day-python/
 │   └── main.py        # FastAPI app: static hosting + WebSocket multiplayer
 ├── static/
 │   ├── index.html     # Tailwind UI shell (menus, HUD, buttons)
-│   └── game.js        # Canvas game engine
+│   ├── game.js        # Canvas game engine
+│   └── favicon.svg    # Snowman site icon (browser tab)
 ├── requirements.txt
 └── README.md
 ```
