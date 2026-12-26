@@ -122,9 +122,9 @@
 
   /* Landscape phones: home + setup menus fit ONE screen, no scrolling */
   @media (orientation: landscape) and (max-height: 600px) {
-    #menuHome, #menuSetup { padding: .4rem; overflow: hidden; }
+    #menuHome, #menuSetup { padding: .4rem; overflow-y: auto; }
     #menuHome .panel, #menuSetup .panel {
-      max-height: 97dvh; overflow: hidden; padding: .55rem 1rem;
+      max-height: 97dvh; overflow-y: auto; padding: .55rem 1rem;
     }
     #menuHome .panel { max-width: 560px; }
     #menuHome .panel > div:first-child { font-size: 1.9rem; line-height: 1; margin-bottom: 0; }
@@ -149,12 +149,12 @@
 
   /* ALL windows fit one landscape-phone screen — no scrolling anywhere */
   @media (orientation: landscape) and (max-height: 600px) {
-    #menuSetup .panel { zoom: .70; }
+    #menuSetup .panel { zoom: .62; }
     #menuHome .panel { zoom: .90; }
-    #menuHelp { padding: .4rem; overflow: hidden; }
-    #menuHelp .panel { zoom: .76; max-height: 126dvh; overflow: hidden; }
+    #menuHelp { padding: .4rem; overflow-y: auto; }
+    #menuHelp .panel { zoom: .76; max-height: 126dvh; overflow-y: auto; }
     .mini-panel { top: .4rem !important; }
-    .mini-panel .panel { zoom: .80; max-height: 118dvh; overflow: hidden; }
+    .mini-panel .panel { zoom: .80; max-height: 118dvh; overflow-y: auto; }
     #chatPanel { bottom: .4rem; }
     #chatPanel .panel { zoom: .88; }
   }
@@ -345,6 +345,6 @@
   </div>
 </div>
 
-<script src="/static/game.js?v=20261226e"></script>
+<script src="/static/game.js?v=20261226f"></script>
 </body>
 </html>
