@@ -532,7 +532,14 @@ function cycleDecor(kind) {
 }
 
 /* ---------- snowman logic ---------- */
-function snowmanHeight(s) { return s.layers.reduce((a, l) => a + l.r * 1.55, 0); }
+function snowmanHeight(s) {
+  const h = s.layers.reduce((a, l) => a + l.r * 1.55, 0);
+  return Math.min(h, 205);   // 3-ball snowman head always stays on screen
+}
+function snowmanScale(s) {
+  const h = s.layers.reduce((a, l) => a + l.r * 1.55, 0);
+  return h > 205 ? 205 / h : 1;
+}
 function breakSnowman(s, cause) {
   snowmen = snowmen.filter(x => x.id !== s.id);
   syncDelete(s.id);
@@ -626,7 +633,7 @@ function placeStackedBall(ball, target) {
     if (ball.r > topR * 1.25 && s.layers.length >= 2) {
       breakSnowman(s, 'heavy'); dropBall(ball, true); return;
     }
-    s.layers.push({ r: ball.r, seed: ball.seed, off: rand(-5, 5) });
+    s.layers.push({ r: Math.min(ball.r, s.layers.length >= 2 ? 34 : 44), seed: ball.seed, off: rand(-5, 5) });
     if (!s.decor) s.decor = defaultDecor(s.layers.length);
     if (s.layers.length === 3 && s.decor.hat === 'earmuff') s.decor.hat = 'tophat';
     s.snowLoad = Math.max(0, s.snowLoad - 0.15);
@@ -639,8 +646,8 @@ function placeStackedBall(ball, target) {
     const base = target.b;
     const s = { id: uid(), x: base.x, seed: base.seed, snowLoad: 0, blink: rand(1, 4), wave: 0,
       decor: defaultDecor(2),
-      layers: [{ r: base.r, seed: base.seed, off: 0 },
-               { r: ball.r, seed: ball.seed, off: rand(-5, 5) }] };
+      layers: [{ r: Math.min(base.r, 54), seed: base.seed, off: 0 },
+               { r: Math.min(ball.r, 44), seed: ball.seed, off: rand(-5, 5) }] };
     state.stats.snowmen++; onSnowmanBuilt(s); submitScoreSoon();
     removeBall(base); removeBall(ball);
     snowmen.push(s); syncEntity(snowmanState(s), 'snowman');
@@ -876,9 +883,18 @@ function updateActionBar() {
   btn.disabled = !player.carry;
   document.getElementById('btnDrop').disabled = !player.carry;
   document.getElementById('btnPick').disabled = !!player.carry;
-  hint.textContent = player.carry
-    ? 'Walk with the ball 🖐️ · click-hold = black dotted throw line, release = throw 🎯 · near a snowman/ball, click it = stack ⛄ · W/S = hand height'
-    : 'Drag on the ground snow to roll a ball ❄️ · A/D or ←/→ to walk';
+  // instructions: show once, then never again
+  if (localStorage.getItem('snowman_hint_seen')) { hint.style.display = 'none'; }
+  else {
+    hint.style.display = '';
+    hint.textContent = player.carry
+      ? 'Walk with the ball 🖐️ · click-hold = black dotted throw line, release = throw 🎯 · near a snowman/ball, click it = stack ⛄ · W/S = hand height'
+      : 'Drag on the ground snow to roll a ball ❄️ · A/D or ←/→ to walk';
+    if (!window._hintTimer) window._hintTimer = setTimeout(() => {
+      localStorage.setItem('snowman_hint_seen', '1');
+      const h = document.getElementById('hint'); if (h) h.style.display = 'none';
+    }, 12000);
+  }
 }
 const KEYMAP = { KeyA: 'left', ArrowLeft: 'left', KeyD: 'right', ArrowRight: 'right',
                  KeyW: 'up', ArrowUp: 'up', KeyS: 'down', ArrowDown: 'down' };
@@ -2595,14 +2611,16 @@ function drawCharacter(c, isMe) {
 function drawSnowman(s) {
   const x = s.x - state.camX, gy = groundY(s.x);
   if (x < -180 || x > W + 180) return;
-  drawShadow(s.x, gy + 2, s.layers[0].r * 1.15);
+  const ss = snowmanScale(s);
+  drawShadow(s.x, gy + 2, s.layers[0].r * ss * 1.15);
   let y = gy;
   const centres = [];
   s.layers.forEach((layer, i) => {
-    const cy = y - layer.r * 0.78;
-    centres.push({ x: x + (layer.off || 0), y: cy, r: layer.r });
-    snowBallFill(x + (layer.off || 0), cy, layer.r, layer.seed, 0, 0.86);
-    y -= layer.r * 1.55;
+    const lr = layer.r * ss;
+    const cy = y - lr * 0.78;
+    centres.push({ x: x + (layer.off || 0) * ss, y: cy, r: lr });
+    snowBallFill(x + (layer.off || 0) * ss, cy, lr, layer.seed, 0, 0.86);
+    y -= lr * 1.55;
   });
   const top = centres[centres.length - 1];
   const twoBall = s.layers.length === 2;
