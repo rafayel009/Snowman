@@ -1343,7 +1343,7 @@ const pet = { kind: 'penguin', x: 1240, facing: 1, hop: 0, state: 'follow',
               fetchBall: null, carryBall: null, think: 3 };
 function togglePet() {
   pet.kind = pet.kind === 'penguin' ? 'fox' : 'penguin';
-  $('btnPet').textContent = pet.kind === 'penguin' ? '🐧' : '🦊';
+  /* pet kind shown in-world; HUD keeps its paw icon */
   toast(pet.kind === 'penguin' ? '🐧 Penguin pet!' : '🦊 Fox pet!');
   sfx.pop();
 }
@@ -3048,7 +3048,7 @@ $('btnMenu').onclick = () => {
 };
 $('btnSound').onclick = () => {
   state.sound = !state.sound;
-  $('btnSound').textContent = state.sound ? '🔊' : '🔇';
+  $('btnSound').classList.toggle('off', !state.sound);
   if (!state.sound && state.music) setMusic(false);
 };
 $('btnHelp').onclick = () => { $('menuHelp').classList.remove('hidden'); $('menuHelp').classList.add('flex'); };

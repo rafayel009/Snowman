@@ -158,6 +158,27 @@
     #chatPanel { bottom: .4rem; }
     #chatPanel .panel { zoom: .88; }
   }
+
+  /* HUD: clear vector game icons, split left / right, with labels */
+  .hud-group { display:flex; gap:.45rem; pointer-events:auto; }
+  .hud-btn {
+    width:52px; height:54px; border-radius:16px; color:#fff; cursor:pointer;
+    display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1px;
+    background:linear-gradient(180deg, rgba(46,74,115,.92), rgba(18,32,54,.94));
+    border:2px solid rgba(255,255,255,.42);
+    box-shadow:0 5px 0 rgba(0,0,0,.38), 0 9px 16px rgba(0,0,0,.35), inset 0 2px 0 rgba(255,255,255,.35);
+    transition:transform .06s, filter .15s; touch-action:manipulation; user-select:none;
+  }
+  .hud-btn svg { width:25px; height:25px; filter:drop-shadow(0 2px 1px rgba(0,0,0,.45)); }
+  .hud-btn span { font-size:8.5px; font-weight:800; letter-spacing:.06em; text-transform:uppercase; line-height:1; text-shadow:0 1px 2px rgba(0,0,0,.6); }
+  .hud-btn:hover { filter:brightness(1.18); }
+  .hud-btn:active { transform:translateY(4px); box-shadow:0 1px 0 rgba(0,0,0,.38); }
+  .hud-btn.off { opacity:.45; filter:grayscale(.8); }
+  @media (orientation: landscape) and (max-height: 600px) {
+    .hud-btn { width:46px; height:48px; border-radius:14px; }
+    .hud-btn svg { width:22px; height:22px; }
+    .hud-group { gap:.35rem; }
+  }
 </style>
 </head>
 <body class="bg-slate-900 overflow-hidden">
@@ -175,26 +196,15 @@
 
 <!-- HUD -->
 <div id="hud" class="fixed inset-x-0 top-0 z-20 hidden pointer-events-none">
-  <div class="flex items-start justify-between gap-2 p-3">
-    <div class="flex gap-2 pointer-events-auto">
-      <button id="btnMenu" class="gbtn gbtn-dark px-4 py-2 text-sm">🏠 Menu</button>
-      <button id="btnSound" class="gbtn gbtn-dark px-3 py-2 text-sm">🔊</button>
-      <button id="btnHelp" class="gbtn gbtn-dark px-3 py-2 text-sm">?</button>
-      <button id="btnFullscreen" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Fullscreen">⛶</button>
-      <button id="btnDecor" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Decorate snowman">🎩</button>
-      <button id="btnPhoto" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Photo">📸</button>
-      <button id="btnMini" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Mini-games">🎮</button>
-      <button id="btnBoard" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Leaderboard">🏆</button>
-      <button id="btnChat" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Chat">💬</button>
-      <button id="btnMusic" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Music">🎵</button>
-      <button id="btnPet" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Pet">🐧</button>
-    </div>
-    <div class="flex flex-col items-end gap-2">
+  <div class="flex items-start justify-between gap-2 p-2.5">
+    <div class="hud-group"><button id="btnMenu" class="hud-btn" title="Menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9.5 21v-6h5v6"/></svg><span>Menu</span></button><button id="btnDecor" class="hud-btn" title="Decor"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 15V4a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v11"/><ellipse cx="12" cy="17" rx="9" ry="2.6"/><path d="M7 12h10"/></svg><span>Decor</span></button><button id="btnChat" class="hud-btn" title="Chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-8 8H4l2.3-2.9A8 8 0 1 1 21 12Z"/><path d="M8.5 11h.01M12 11h.01M15.5 11h.01" stroke-width="3"/></svg><span>Chat</span></button><button id="btnMini" class="hud-btn" title="Games"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="7" width="19" height="11" rx="5.5"/><path d="M8 10.5v4M6 12.5h4"/><path d="M15.5 11h.01M18 13.5h.01" stroke-width="2.8"/></svg><span>Games</span></button><button id="btnBoard" class="hud-btn" title="Rank"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4h10v5a5 5 0 0 1-10 0V4Z"/><path d="M7 5H4a3 3 0 0 0 3 4M17 5h3a3 3 0 0 1-3 4"/><path d="M12 14v3M8.5 21h7M10 17h4l.7 4H9.3L10 17Z"/></svg><span>Rank</span></button><button id="btnPhoto" class="hud-btn" title="Photo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="13" rx="2.5"/><circle cx="12" cy="13.5" r="3.6"/><path d="M8.5 7 10 4h4l1.5 3"/></svg><span>Photo</span></button></div>
+    <div class="flex flex-col items-center gap-1.5 pt-1">
       <div id="roomChip" class="hud-pill px-4 py-1.5 text-sm hidden"></div>
       <div id="playersChip" class="hud-pill px-4 py-1.5 text-sm hidden max-w-[60vw] truncate"></div>
       <div id="scoreChip" class="hud-pill px-4 py-1.5 text-sm">⭐ 0</div>
       <div id="eventChip" class="hud-pill px-4 py-1.5 text-sm hidden"></div>
     </div>
+    <div class="hud-group"><button id="btnSound" class="hud-btn" title="Sound"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10v4h3.5L12 18V6l-4.5 4H4Z"/><path d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7.5 7.5 0 0 1 0 10"/></svg><span>Sound</span></button><button id="btnMusic" class="hud-btn" title="Music"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.8"/><circle cx="17.5" cy="16" r="2.8"/></svg><span>Music</span></button><button id="btnPet" class="hud-btn" title="Pet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="9" r="2"/><circle cx="10.2" cy="5.8" r="2.1"/><circle cx="14.6" cy="5.8" r="2.1"/><circle cx="18.4" cy="9.4" r="2"/><path d="M12.2 11c3.2 0 5.8 2.6 5.8 5.4 0 2-1.6 3.1-3.6 2.7-1.4-.3-3-.3-4.4 0C8 19.5 6.4 18.4 6.4 16.4 6.4 13.6 9 11 12.2 11Z"/></svg><span>Pet</span></button><button id="btnHelp" class="hud-btn" title="Help"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.2"/><path d="M9.6 9.2A2.6 2.6 0 1 1 12 12.4V14"/><path d="M12 17.2h.01" stroke-width="3"/></svg><span>Help</span></button><button id="btnFullscreen" class="hud-btn" title="Full"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>Full</span></button></div>
   </div>
 </div>
 
@@ -335,6 +345,6 @@
   </div>
 </div>
 
-<script src="/static/game.js?v=20261226d"></script>
+<script src="/static/game.js?v=20261226e"></script>
 </body>
 </html>
