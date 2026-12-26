@@ -505,9 +505,17 @@ canvas.addEventListener('pointermove', e => {
 function endPointer(e) {
   if (!pointer.down) return;
   pointer.down = false; pointer.panning = false;
+  if (e && e.clientX !== undefined) {   // aim at where it was actually released
+    pointer.x = toLogicalX(e.clientX); pointer.y = toLogicalY(e.clientY);
+    pointer.worldX = screenToWorld(pointer.x);
+  }
   if (player.aiming) {
     player.aiming = false;
-    if (player.carry) { releaseCursorAction(); return; }
+    if (player.carry) {
+      const heldMs = performance.now() - pointer.downT;
+      if (heldMs < 170 && pointer.moved < 14) return;  // quick tap: keep in hand
+      releaseCursorAction(); return;
+    }
   }
   if (player.rolling) {
     const b = player.rolling; player.rolling = null;
@@ -557,10 +565,21 @@ function throwVelocity() {
   const handX = player.x + player.facing * 20;
   const handY = groundY(player.x) - (player.handLift || 110)
               - (player.carry ? player.carry.r * 0.25 : 0);
-  const dx = pointer.worldX - handX, dy = pointer.y - handY;
   const heavy = player.carry ? clamp(38 / player.carry.r, 0.45, 1.15) : 1;
-  let vx = clamp(dx * 2.6, -950, 950) * heavy;
-  let vy = clamp(dy * 2.6 - 260, -980, 200) * heavy;
+  // ballistic solution: the ball flies along the dotted arc and lands at
+  // the cursor target (heavy balls fall a bit short). This guarantees a
+  // real throw with proper velocity instead of a drop at the feet.
+  let tx = pointer.worldX;
+  let ty = Math.min(pointer.y, groundY(tx) - 6);
+  tx = handX + (tx - handX) * clamp(heavy, 0.55, 1);
+  const dx = tx - handX, dy = ty - handY;
+  const flight = clamp(Math.abs(dx) / 640, 0.5, 1.2);
+  let vx = dx / flight;
+  let vy = (dy - 0.5 * 1500 * flight * flight) / flight;
+  // never a feeble lob when aiming away from yourself
+  if (Math.abs(pointer.worldX - player.x) > 90 && Math.abs(vx) < 260)
+    vx = Math.sign(pointer.worldX - player.x) * 260;
+  vy = clamp(vy, -1020, 260);
   // aim assist toward nearest opponent/bot in throw mode
   let best = null, bestD = 420;
   const targets = [...Object.values(remotePlayers), ...bots];
@@ -569,10 +588,10 @@ function throwVelocity() {
     if (d < bestD) { bestD = d; best = t; }
   }
   if (best) {
-    const tx = best.x, ty = groundY(best.x) - 80;
-    const flight = clamp(Math.abs(tx - handX) / 620, 0.45, 1.25);
-    vx = lerp(vx, (tx - handX) / flight, 0.55);
-    vy = lerp(vy, (ty - handY) / flight - 0.5 * 1500 * flight, 0.55);
+    const bx = best.x, by = groundY(best.x) - 80;
+    const bf = clamp(Math.abs(bx - handX) / 620, 0.45, 1.25);
+    vx = lerp(vx, (bx - handX) / bf, 0.55);
+    vy = lerp(vy, (by - handY) / bf - 0.5 * 1500 * bf, 0.55);
   }
   return { vx, vy, handX, handY };
 }
@@ -624,7 +643,7 @@ function updateActionBar() {
   document.getElementById('btnDrop').disabled = !player.carry;
   document.getElementById('btnPick').disabled = !!player.carry;
   hint.textContent = player.carry
-    ? 'Raise cursor over a snowman & release = stack ⛄ · hold, aim & release = throw 🎯'
+    ? 'Press & hold, move cursor to aim (dotted line), release = throw 🎯 · over a snowman & release = stack ⛄'
     : 'Drag on the ground snow to roll a ball ❄️';
 }
 window.addEventListener('keydown', e => {
@@ -823,8 +842,10 @@ function updatePlayer(dt) {
     }
   } else if (!player.rolling && state.mode !== 'menu') {
     targetX = clamp(pointer.worldX, 60, WORLD_W - 60);
-    if (player.aiming && Math.abs(pointer.worldX - player.x) > 300) {
-      targetX = null;                        // aiming far away: stand still
+    if (player.aiming) {
+      // press-hold aiming: stand still, otherwise the character runs to the
+      // cursor, dx collapses to ~0 and the throw drops at his feet
+      targetX = null;
       player.facing = pointer.worldX >= player.x ? 1 : -1;
     }
   }
@@ -1824,22 +1845,38 @@ function render() {
     ctx.arc(rx, ry - player.carry.r * 0.55, player.carry.r * 0.92, 0, TAU);
     ctx.fill();
   }
-  // throw aim arc (while cursor-aiming away from a snowman, or Throw mode)
+  // throw aim line: clear dotted trajectory while press-hold aiming
+  // (also in Throw mode), suppressed only in stack position
   if (state.mode !== 'menu' && player.carry && !stackPos &&
       (player.aiming || actionMode === 'throw')) {
     const { vx, vy, handX, handY } = throwVelocity();
-    ctx.fillStyle = 'rgba(255,255,255,.9)';
     let px = handX, py = handY, pvx = vx, pvy = vy;
-    for (let i = 0; i < 26; i++) {
-      const step = 0.055;
+    for (let i = 0; i < 42; i++) {
+      const step = 0.045;
       pvy += 1500 * step; px += pvx * step; py += pvy * step;
       if (py > groundY(px)) break;
       if (i % 2 === 0) {
-        ctx.globalAlpha = 1 - i / 30;
-        ctx.beginPath(); ctx.arc(px - state.camX, py, 4.4 - i * 0.1, 0, TAU); ctx.fill();
+        const sx = px - state.camX;
+        ctx.globalAlpha = 1 - i / 52;
+        // black dotted line, clearly visible against the snow
+        // (thin white halo keeps it readable against a dark sky)
+        ctx.fillStyle = 'rgba(255,255,255,.85)';
+        ctx.beginPath(); ctx.arc(sx, py, 6.4 - i * 0.07, 0, TAU); ctx.fill();
+        ctx.fillStyle = '#000000';
+        ctx.beginPath(); ctx.arc(sx, py, 4.6 - i * 0.05, 0, TAU); ctx.fill();
       }
     }
     ctx.globalAlpha = 1;
+    // target ring at the cursor while aiming
+    if (player.aiming) {
+      const tx = pointer.worldX - state.camX;
+      const ty = Math.min(pointer.y, groundY(pointer.worldX) - 6);
+      const pulse = 1 + Math.sin(performance.now() * 0.01) * 0.15;
+      ctx.strokeStyle = 'rgba(0,0,0,.95)'; ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.arc(tx, ty, 13 * pulse, 0, TAU); ctx.stroke();
+      ctx.beginPath(); ctx.arc(tx, ty, 3, 0, TAU);
+      ctx.fillStyle = '#000000'; ctx.fill();
+    }
   }
 
   // characters behind held balls, then balls, then chunk particles
