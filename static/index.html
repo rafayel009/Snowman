@@ -119,6 +119,33 @@
     55%, 85% { transform: rotate(90deg); }
     100% { transform: rotate(90deg); }
   }
+
+  /* Landscape phones: home + setup menus fit ONE screen, no scrolling */
+  @media (orientation: landscape) and (max-height: 600px) {
+    #menuHome, #menuSetup { padding: .4rem; overflow: hidden; }
+    #menuHome .panel, #menuSetup .panel {
+      max-height: 97dvh; overflow: hidden; padding: .55rem 1rem;
+    }
+    #menuHome .panel { max-width: 560px; }
+    #menuHome .panel > div:first-child { font-size: 1.9rem; line-height: 1; margin-bottom: 0; }
+    #menuHome h1 { font-size: 1.85rem; line-height: 1.1; }
+    #menuHome .panel > p:first-of-type { margin: .15rem 0 .5rem; font-size: .85rem; }
+    #menuHome .panel > p:first-of-type br { display: none; }
+    #btnSolo, #btnMulti { padding: .5rem 1rem; font-size: 1.2rem; margin-bottom: .45rem; }
+    #btnFullscreenHome { padding: .35rem 1rem; font-size: .95rem; margin-top: 0; }
+    #menuHome .panel > p:last-of-type { margin-top: .4rem; font-size: .62rem; line-height: 1.25; }
+    #menuSetup h2 { font-size: 1.4rem; margin-bottom: .35rem; }
+    #menuSetup .gin { padding: .3rem .7rem; font-size: 1rem; }
+    #inpName { margin-bottom: .45rem; }
+    #avatarPreview { width: 64px; height: 75px; }
+    #menuSetup .chip { padding: .15rem .45rem; font-size: .78rem; }
+    .swatch { width: 1.25rem; height: 1.25rem; }
+    #btnCreate, #btnStrangers { padding: .45rem 1rem; font-size: 1.05rem; margin-top: .45rem; }
+    #menuSetup .flex.gap-2.mt-3 { margin-top: .45rem; }
+    #btnJoin { padding: .3rem 1rem; font-size: 1rem; }
+    #btnBack { padding: .3rem 1rem; font-size: .95rem; }
+    #setupError { margin-top: .2rem; height: 1rem; font-size: .75rem; }
+  }
 </style>
 </head>
 <body class="bg-slate-900 overflow-hidden">
