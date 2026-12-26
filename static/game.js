@@ -345,6 +345,28 @@ function connectMulti(joinMsg) {
         applyRemoteEntity(m.entity);
       } else if (m.type === 'entities') {
         for (const e of m.entities) applyRemoteEntity(e);
+      } else if (m.type === 'snapshot') {
+        // Coalesced room tick: all changed players/entities in ONE
+        // message (was one broadcast per player per update = O(n^2)).
+        for (const pl of m.players || []) {
+          if (pl.id === myId) continue;
+          const rp = remotePlayers[pl.id] ||
+            (remoteDirty = true, remotePlayers[pl.id] = { ...pl });
+          Object.assign(rp, pl); if (pl.x !== undefined) rp.tx = pl.x;
+        }
+        if (m.entities && m.entities.length) {
+          // index once per batch instead of .find() per entity
+          const idx = { ball: new Map(), snowman: new Map(), pile: new Map() };
+          for (const b of balls) idx.ball.set(b.id, b);
+          for (const sm of snowmen) idx.snowman.set(sm.id, sm);
+          for (const pl2 of piles) idx.pile.set(pl2.id, pl2);
+          for (const e of m.entities) applyRemoteEntity(e, idx);
+        }
+        for (const id of m.deleted || []) {
+          balls = balls.filter(b => b.id !== id);
+          snowmen = snowmen.filter(sm => sm.id !== id);
+          piles = piles.filter(pl2 => pl2.id !== id);
+        }
       } else if (m.type === 'entity_del') {
         balls = balls.filter(b => b.id !== m.id);
         snowmen = snowmen.filter(s => s.id !== m.id);
@@ -371,17 +393,30 @@ function connectMulti(joinMsg) {
     ws.onclose = () => { if (state.mode === 'multi') toast('🔌 Disconnected'); };
   });
 }
-function applyRemoteEntity(e) {
+function applyRemoteEntity(e, idx) {
+  const find = (arr, kind) => idx ? idx[kind].get(e.id) : arr.find(x => x.id === e.id);
   if (e.kind === 'ball') {
-    const b = balls.find(x => x.id === e.id);
-    if (b) Object.assign(b, e); else balls.push({ squash: 0, restT: 0, ...e });
+    const b = find(balls, 'ball');
+    if (b) Object.assign(b, e);
+    else { const nb = { squash: 0, restT: 0, ...e }; balls.push(nb);
+           if (idx) idx.ball.set(e.id, nb); }
   } else if (e.kind === 'snowman') {
-    const s = snowmen.find(x => x.id === e.id);
-    if (s) Object.assign(s, e); else snowmen.push({ blink: rand(1, 4), wave: 0, ...e });
+    const s = find(snowmen, 'snowman');
+    if (s) Object.assign(s, e);
+    else { const ns = { blink: rand(1, 4), wave: 0, ...e }; snowmen.push(ns);
+           if (idx) idx.snowman.set(e.id, ns); }
   } else if (e.kind === 'pile') {
-    const p = piles.find(x => x.id === e.id);
-    if (p) Object.assign(p, e); else piles.push({ age: 0, ...e });
+    const p = find(piles, 'pile');
+    if (p) Object.assign(p, e);
+    else { const np = { age: 0, ...e }; piles.push(np);
+           if (idx) idx.pile.set(e.id, np); }
   }
+}
+/* Crowd scaling: with many players on screen, trim particles so frame
+   time stays flat no matter how busy the valley gets. */
+function crowdScale() {
+  const n = getRemote().length + bots.length;
+  return n <= 4 ? 1 : n <= 8 ? 0.65 : n <= 14 ? 0.45 : 0.3;
 }
 function updateRoomChip(code) {
   const chip = document.getElementById('roomChip');
@@ -1277,7 +1312,7 @@ function updateSnowmen(dt, wm) {
   }
 }
 function updateFlakes(dt, wm) {
-  const target = Math.floor((40 + wm.snow * 340) * QUALITY.flakeScale);
+  const target = Math.floor((40 + wm.snow * 340) * QUALITY.flakeScale * crowdScale());
   while (flakes.length < target)
     flakes.push({ x: state.camX + rand(-80, W + 80), y: rand(-40, -5),
       r: rand(1, 3.4), ph: rand(0, TAU), fall: rand(0.7, 1.3) });
@@ -2730,8 +2765,10 @@ function render() {
   drawPine(2320 - state.camX, groundY(2320) + 4, 2.2, phaseName() === 'night');
 
   drawIgloo();
-  for (const p of piles) drawPile(p);
-  for (const s of snowmen) drawSnowman(s);
+  for (const p of piles) { const sx = p.x - state.camX;
+    if (sx > -160 && sx < W + 160) drawPile(p); }
+  for (const s of snowmen) { const sx = s.x - state.camX;
+    if (sx > -160 && sx < W + 160) drawSnowman(s); }
   drawTarget();
 
   // stack landing ring (cursor stack position, or Stack mode button)
@@ -2795,6 +2832,8 @@ function render() {
 
   // characters behind held balls, then balls, then chunk particles
   for (const p of getRemote()) {
+    const sx = p.x - state.camX;
+    if (sx < -140 || sx > W + 140) continue;   // off-screen: skip draw
     if (p.petKind) drawPet({ x: p.petX ?? p.x - 60, kind: p.petKind,
                              facing: p.facing, hop: state.time * 6 });
     drawCharacter(p, false);

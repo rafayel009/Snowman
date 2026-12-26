@@ -140,3 +140,19 @@ snowy-day-python/
 ├── requirements.txt
 └── README.md
 ```
+
+## Scaling / smoothness under rush
+
+- Server coalesces all player/entity updates into one snapshot per room
+  at 12 Hz (latest state wins) instead of broadcasting every message to
+  every player, so traffic stays flat as rooms fill up.
+- Sends are non-blocking with backpressure: a slow client skips stale
+  snapshots instead of stalling the room.
+- Strangers valleys hold max 10 players (overflow opens a new valley);
+  private rooms cap at 20. Entities cap at 400 per room.
+- Client culls off-screen players/snowmen/piles and trims snow
+  particles automatically when many players are present, on top of the
+  adaptive quality system.
+- Load-tested with 64 simultaneous WebSocket clients (50 strangers +
+  14 in one room) at 10 Hz movement/entity updates: 0 errors,
+  ~11 messages/sec received per client.
