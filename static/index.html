@@ -314,7 +314,13 @@
 
 <!-- Chat panel -->
 <div id="chatPanel" class="mini-panel left-3 bottom-24 hidden w-[min(320px,86vw)]">
-  <div class="panel p-3 text-white">
+  <div class="panel p-3 text-white relative">
+    <div class="flex items-center justify-between mb-2">
+      <span class="font-bold">Chat</span>
+      <button id="btnChatClose" title="Close chat" style="width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:linear-gradient(180deg,#e63b2e,#b91c1c);border:2px solid rgba(255,255,255,.45);box-shadow:0 3px 0 rgba(0,0,0,.4);color:#fff;cursor:pointer">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M5 5l14 14M19 5L5 19"/></svg>
+      </button>
+    </div>
     <div id="chatLog" class="text-sm space-y-1 overflow-y-auto mb-2" style="max-height:180px"></div>
     <div class="flex gap-1 mb-2" id="emojiRow"></div>
     <div class="flex gap-2">
@@ -345,6 +351,6 @@
   </div>
 </div>
 
-<script src="/static/game.js?v=20261226f"></script>
+<script src="/static/game.js?v=20261226g"></script>
 </body>
 </html>

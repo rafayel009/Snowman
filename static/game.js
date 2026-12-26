@@ -487,7 +487,7 @@ function reactPlayer() {
   player.react = REACTS[(Math.random() * REACTS.length) | 0];
   player.reactT = 0.9;
   player.bubble = HIT_LINES[(Math.random() * HIT_LINES.length) | 0];
-  player.bubbleT = 1.8;
+  player.bubbleT = 3.5;
   sfx.splat();
 }
 function reactBot(bot) {
@@ -496,7 +496,7 @@ function reactBot(bot) {
   bot.react = REACTS[(Math.random() * REACTS.length) | 0];
   bot.reactT = 0.9;
   bot.bubble = HIT_LINES[(Math.random() * HIT_LINES.length) | 0];
-  bot.bubbleT = 1.8;
+  bot.bubbleT = 3.5;
 }
 
 /* ---------- snowman decorating ---------- */
@@ -1615,7 +1615,7 @@ function chatLog(name, text, mine = false) {
   log.scrollTop = log.scrollHeight;
 }
 function sayBubble(who, text) {
-  who.bubble = text; who.bubbleT = 2.6;
+  who.bubble = text; who.bubbleT = 6;
 }
 function sendChat() {
   const inp = $('chatInput');
@@ -3085,6 +3085,7 @@ $('btnTeam').onclick = toggleTeamMode;
 $('btnMusic').onclick = () => setMusic(!state.music);
 $('btnPet').onclick = togglePet;
 $('btnChat').onclick = () => $('chatPanel').classList.toggle('hidden');
+$('btnChatClose').onclick = () => $('chatPanel').classList.add('hidden');
 $('chatSend').onclick = sendChat;
 $('chatInput').addEventListener('keydown', e => {
   e.stopPropagation();
