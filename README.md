@@ -61,21 +61,28 @@ Example (Render): create a Web Service from this folder, build command
 |---|---|---|
 | `PORT` | `8000` (via uvicorn flag) | Port to listen on |
 | `BOT_LOBBY_CODE` | *(set in code)* | Private testing bot-lobby room code |
+| `LEADERBOARD_PATH` | `leaderboard.json` | Where today's leaderboard is stored |
 
 ## Controls
 
 - **Cursor / touch** moves your character and aims. Drag on the ground snow
   to roll and grow a snowball (it leaves a trench); drag the sky to pan.
-- **Cursor stack / throw:** picking up a ball makes your character stop —
-  no walking while holding a ball. Raising the cursor raises your hand
-  (capped a little above your head). **Near a snowman/base ball, just
-  click it to stack** — no button needed; your hand stretches up to the
-  snowman's top so the next ball can be placed. **Far from it, hold, aim
-  with the black dotted line, and release to throw.** Releasing low beside
-  yourself drops the ball. Walking (empty hands) is slower and eased.
+- **Cursor stack / throw:** you can walk while holding a ball. Raising
+  the cursor raises your hand (capped a little above your head).
+  **Click and hold** and the black dotted throw line appears — aim and
+  release to throw; there is no line before you click, and you plant
+  your feet while aiming. **Near a snowman/base ball, just click it to
+  stack** — no button needed; your hand stretches up to the snowman's
+  top so the next ball can be placed. Releasing low beside yourself
+  drops the ball. Walking is slower and eased, ball in hand or not.
 - **Throw / Stack** mode buttons + the big action button still work as a
-  backup; **Drop** and **Pick up** buttons too. Keyboard: `Space`
-  action, `T` throw mode, `B` stack mode, `X` drop.
+  backup; **Drop** and **Pick up** buttons too. Keyboard: `A`/`D` or
+  `←`/`→` walk (also while carrying a ball), `W`/`S` or `↑`/`↓`
+  raise/lower
+  your hand while carrying (same height caps as the cursor, up to the
+  snowman's top when stacking), `Space` action, `T` throw mode,
+  `B` stack mode, `X` drop. Moving the pointer hands control back to
+  the cursor; keys are ignored while typing in chat/name fields.
 - Brush snow off snowmen with your cursor before the load breaks them!
 - **Phones:** gameplay is landscape-only — portrait phones show a
   friendly rotate-your-phone prompt. Tap **⛶ Fullscreen** (home screen
@@ -89,6 +96,36 @@ Example (Render): create a Web Service from this folder, build command
   and restores them when there is headroom. Scenery (mountains, forest,
   cabin, pines, balls) is pre-rendered to sprites, and multiplayer sync
   is throttled/batched.
+
+## Features
+
+- **Decorate snowmen** (🎩): change hat (top hat / earmuffs / Santa /
+  beanie / crown / none), scarf colour, eyes (coal / star / button /
+  sleepy) and nose (carrot / pinecone / stick / berry) on the snowman
+  nearest you. **📸 Photo** downloads a PNG of the scene.
+- **Mini-games** (🎮): **target throw** (60 seconds, rings worth
+  10/20/30), **snowman race** (first to finish a 3-ball snowman; bots
+  race too in the bot lobby), and **team snow fight** (red vs blue —
+  hit the other team to score; teams auto-assigned in multiplayer).
+- **Chat + emoji** (💬): multiplayer chat (rate- and length-limited)
+  with speech bubbles, plus quick-emoji buttons.
+- **Leaderboard + daily challenge** (🏆): today's top scores and a
+  rotating daily challenge with a 🏅 badge. Stored in a small JSON file
+  (`leaderboard.json`, path overridable with `LEADERBOARD_PATH`); on
+  read-only hosts it simply lives in memory.
+- **New areas:** a slippery **frozen lake** (right — you and loose
+  balls slide), a **snowy hill** (left — balls roll downhill), and an
+  **igloo** building spot (middle — carry 12 snowballs there and click
+  the spot, or use the igloo button in the decorate panel).
+- **Pet** (🐧/🦊): a penguin or fox follows you and occasionally
+  fetches a loose snowball.
+- **Sound:** 🎵 cozy synth winter music toggle, snow-crunch footsteps
+  and rolling sounds. 🔊 mutes everything.
+
+All of it is built to stay smooth: decorations/areas/pet are a handful
+of cheap canvas shapes, terrain is a precomputed lookup, chat and
+leaderboard traffic is throttled, and the adaptive-quality system
+still steps resolution/particles down on weak devices.
 
 ## Project layout
 

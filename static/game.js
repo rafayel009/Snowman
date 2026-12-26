@@ -74,9 +74,27 @@ const snowGainFactor = new Float32Array(COLS);
 for (let i = 0; i < COLS; i++) snowGainFactor[i] = 0.7 + 0.3 * Math.sin(i * 1.7);
 const colAt = x => clamp(Math.floor(x / COL_W), 0, COLS - 1);
 function groundBaseY() { return H * (SHORT ? 0.70 : 0.78); }
+/* Terrain profile precomputed per column (cheap lookup in hot paths):
+   a snowy hill on the left, a flat igloo clearing in the middle and a
+   flat frozen lake on the right, over the gentle base undulation. */
+const LAKE = { x0: 2080, x1: 2480 };
+const IGLOO_X = 1760;
+const terrainOff = new Float32Array(COLS);
+for (let i = 0; i < COLS; i++) {
+  const x = i * COL_W;
+  let off = Math.sin(x * 0.0016) * 14 + Math.sin(x * 0.004 + 2) * 6;
+  const hd = (x - 300) / 190;
+  off -= 78 * Math.exp(-hd * hd);                    // hill
+  const lakeBlend = clamp((x - (LAKE.x0 - 90)) / 90, 0, 1) *
+                    clamp(((LAKE.x1 + 90) - x) / 90, 0, 1);
+  off = lerp(off, 16, lakeBlend);                    // lake: flat ice
+  const ig = (x - IGLOO_X) / 150;
+  off = lerp(off, 8, Math.exp(-ig * ig) * 0.85);    // igloo clearing
+  terrainOff[i] = off;
+}
+const onLake = x => x > LAKE.x0 && x < LAKE.x1;
 function groundY(x) {
-  const hill = Math.sin(x * 0.0016) * 14 + Math.sin(x * 0.004 + 2) * 6;
-  return groundBaseY() + hill - snowDepth[colAt(x)] * 0.55;
+  return groundBaseY() + terrainOff[colAt(x)] - snowDepth[colAt(x)] * 0.55;
 }
 function groundSlope(x) { return (groundY(x + 14) - groundY(x - 14)) / 28; }
 
@@ -96,7 +114,9 @@ const state = {
   weatherTimer: rand(45, 80),
   dayT: 0.32,             // 0..1 (0.25 sunrise, 0.5 noon, 0.75 dusk, 0/1 midnight)
   windGust: 0, score: 0, combo: 0, comboT: 0, time: 0,
-  camX: 700, sound: true, botLobby: false,
+  camX: 700, sound: true, botLobby: false, music: false,
+  stats: { hits: 0, snowmen: 0, target: 0, igloo: 0, throws: 0 },
+  teamMode: false, teamScores: { red: 0, blue: 0 },
 };
 function computeWeatherMix() {
   const a = WEATHER[state.weatherFrom], b = WEATHER[state.weather], t = state.weatherT;
@@ -142,8 +162,53 @@ function beep(freq, dur = 0.12, type = 'sine', vol = 0.12, slide = 0) {
     o.connect(g).connect(AC.destination); o.start(); o.stop(AC.currentTime + dur);
   } catch (e) { /* no audio */ }
 }
+let noiseBuf = null, lastCrunch = 0;
+function crunch(vol = 0.05) {
+  if (!state.sound) return;
+  const now = performance.now();
+  if (now - lastCrunch < 130) return;      // throttled: cheap + natural
+  lastCrunch = now;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    if (!noiseBuf) {
+      noiseBuf = AC.createBuffer(1, AC.sampleRate * 0.25, AC.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+    }
+    const src = AC.createBufferSource(); src.buffer = noiseBuf;
+    src.playbackRate.value = rand(0.8, 1.25);
+    const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 900;
+    const g = AC.createGain(); g.gain.value = vol;
+    src.connect(f).connect(g).connect(AC.destination); src.start();
+  } catch (e) { /* no audio */ }
+}
+/* Cozy winter music: slow pentatonic synth pads + soft bells, scheduled
+   on a lazy interval (no per-frame cost). */
+let musicTimer = null, musicStep = 0;
+const MUSIC_CHORDS = [[261.6, 329.6, 392], [220, 261.6, 329.6],
+                      [174.6, 220, 261.6], [196, 246.9, 293.7]];
+const MUSIC_BELLS = [523.3, 587.3, 659.3, 784, 659.3, 587.3];
+function setMusic(on) {
+  state.music = on;
+  const btn = document.getElementById('btnMusic');
+  if (btn) btn.textContent = on ? '🎶' : '🎵';
+  if (musicTimer) { clearInterval(musicTimer); musicTimer = null; }
+  if (!on) return;
+  const playStep = () => {
+    if (!state.music || !state.sound) return;
+    const chord = MUSIC_CHORDS[(musicStep >> 2) % MUSIC_CHORDS.length];
+    if (musicStep % 4 === 0)
+      for (const f of chord) beep(f, 2.6, 'sine', 0.028);
+    if (musicStep % 2 === 0)
+      beep(MUSIC_BELLS[musicStep % MUSIC_BELLS.length] * (musicStep % 8 < 4 ? 1 : 0.5),
+           1.1, 'triangle', 0.035);
+    musicStep++;
+  };
+  playStep();
+  musicTimer = setInterval(playStep, 620);
+}
 const sfx = {
-  roll: () => beep(rand(180, 240), 0.08, 'triangle', 0.04),
+  roll: () => { crunch(0.045); beep(rand(180, 240), 0.08, 'triangle', 0.025); },
   pickup: () => beep(520, 0.1, 'sine', 0.1, 200),
   throwIt: () => beep(700, 0.18, 'sine', 0.09, -420),
   splat: () => beep(160, 0.16, 'triangle', 0.16, -80),
@@ -195,11 +260,17 @@ const player = {
   throwAnim: 0, react: null, reactT: 0, bubble: '', bubbleT: 0,
   handLift: 96,           // how high the held ball is (px above ground)
   aiming: false,          // press-holding with a ball: cursor stack/throw
-  name: 'Snowy', avatar: myAvatar, hitCooldown: 0,
+  name: 'Snowy', avatar: myAvatar, hitCooldown: 0, team: 'red',
 };
 const pointer = { x: W / 2, y: H / 2, down: false, downX: 0, downY: 0, downT: 0,
                   worldX: 1300, panning: false, lastX: 0, moved: 0 };
 let actionMode = 'throw'; // throw | stack
+/* Keyboard movement: A/D or ←/→ walk — also while carrying a ball —
+   W/S or ↑/↓ raise/lower the held ball. Last input wins:
+   kbControl stays on after a movement key until the pointer moves. */
+const keys = { left: false, right: false, up: false, down: false };
+let kbControl = false;    // keyboard is driving movement (cursor walk off)
+let kbHandLift = null;    // keyboard-set hand height; null = cursor drives
 
 function newBall(x, y, r) {
   return { id: uid(), x, y, vx: 0, vy: 0, r, seed: (Math.random() * 1e9) | 0,
@@ -245,6 +316,8 @@ function connectMulti(joinMsg) {
       if (m.type === 'joined') {
         myId = m.playerId; roomKind = m.roomKind;
         state.botLobby = !!m.botLobby;
+        if (m.team) player.team = m.team;
+        if (m.teamScores) state.teamScores = m.teamScores;
         state.dayT = ((m.dayElapsed / DAY_LEN) + 0.32) % 1;
         setWeather(m.weather, false);
         remotePlayers = {}; remoteDirty = true;
@@ -280,6 +353,18 @@ function connectMulti(joinMsg) {
         setWeather(m.weather);
       } else if (m.type === 'hit') {
         if (m.targetId === myId) reactPlayer();
+      } else if (m.type === 'chat' || m.type === 'emoji') {
+        chatLog(m.name || 'Snowy', m.text);
+        const p = remotePlayers[m.fromId];
+        if (p) sayBubble(p, m.text.length > 26 ? m.text.slice(0, 26) + '…' : m.text);
+      } else if (m.type === 'team_scores') {
+        state.teamScores = m.teamScores; updateEventChip();
+      } else if (m.type === 'event') {
+        const who = m.name || 'Someone';
+        if (m.kind === 'race_start') toast('⛄ ' + who + ' started a snowman race!');
+        else if (m.kind === 'race_finish') toast('🏆 ' + who + ' finished their snowman!');
+        else if (m.kind === 'target_start') toast('🎯 ' + who + ' is target-throwing!');
+        else if (m.kind === 'igloo_done') toast('🛖 ' + who + ' finished the igloo!');
       }
     };
     ws.onerror = () => { if (!settled) { settled = true; reject(new Error('Connection failed')); } };
@@ -324,9 +409,11 @@ function netTick(dt) {
     handLift: Math.round(player.handLift / 4) * 4,
     react: player.reactT > 0 ? player.react : null,
     bubble: player.bubbleT > 0 ? player.bubble : '',
+    petKind: pet.kind, petX: Math.round(pet.x), team: player.team,
   };
   const key = st.x + '|' + st.pose + '|' + st.facing + '|' + st.carryR + '|' +
-              st.handLift + '|' + st.react + '|' + st.bubble;
+              st.handLift + '|' + st.react + '|' + st.bubble + '|' +
+              st.petKind + '|' + Math.round(st.petX / 24);
   if (key !== lastPlayerMsg) {         // only send when something changed
     lastPlayerMsg = key;
     netSend({ type: 'player', state: st });
@@ -344,7 +431,8 @@ const ballState = b => ({ id: b.id, x: Math.round(b.x), y: Math.round(b.y),
   vx: Math.round(b.vx), vy: Math.round(b.vy), r: Math.round(b.r),
   seed: b.seed, state: b.state, spin: b.spin });
 const snowmanState = s => ({ id: s.id, x: Math.round(s.x), layers: s.layers,
-  snowLoad: Math.round(s.snowLoad * 100) / 100, seed: s.seed });
+  snowLoad: Math.round(s.snowLoad * 100) / 100, seed: s.seed,
+  decor: s.decor || defaultDecor(s.layers.length) });
 const pileState = p => ({ id: p.id, x: Math.round(p.x), w: Math.round(p.w),
   h: Math.round(p.h), seed: p.seed, accessory: p.accessory });
 
@@ -365,6 +453,38 @@ function reactBot(bot) {
   bot.reactT = 0.9;
   bot.bubble = HIT_LINES[(Math.random() * HIT_LINES.length) | 0];
   bot.bubbleT = 1.8;
+}
+
+/* ---------- snowman decorating ---------- */
+const DECOR = {
+  hat: ['tophat', 'earmuff', 'santa', 'beanie', 'crown', 'none'],
+  scarf: ['#e63b2e', '#ec4899', '#1d8fe0', '#22a94b', '#f59e0b', '#a855f7'],
+  eyes: ['coal', 'star', 'button', 'sleepy'],
+  nose: ['carrot', 'pinecone', 'stick', 'berry'],
+};
+function defaultDecor(layers) {
+  return { hat: layers >= 3 ? 'tophat' : 'earmuff',
+           scarf: layers >= 3 ? '#e63b2e' : '#ec4899',
+           eyes: 'coal', nose: 'carrot' };
+}
+function nearestSnowman() {
+  let best = null, bestD = 1e9;
+  for (const sm of snowmen) {
+    const d = Math.abs(sm.x - player.x);
+    if (d < bestD) { bestD = d; best = sm; }
+  }
+  return bestD < 520 ? best : null;
+}
+function cycleDecor(kind) {
+  const sm = nearestSnowman();
+  if (!sm) { toast('⛄ No snowman near you — build one, then decorate!'); return; }
+  sm.decor = sm.decor || defaultDecor(sm.layers.length);
+  const opts = DECOR[kind];
+  const i = opts.indexOf(sm.decor[kind]);
+  sm.decor[kind] = opts[(i + 1) % opts.length];
+  syncEntity(snowmanState(sm), 'snowman');
+  sfx.pop();
+  toast('🎩 ' + kind + ': ' + sm.decor[kind]);
 }
 
 /* ---------- snowman logic ---------- */
@@ -445,7 +565,7 @@ function releaseCursorAction() {
   const b = player.carry; if (!b) return;
   const t = inStackPosition();
   if (t) {                    // near the snowman/base + click/release: stack
-    placeStackedBall(b, t);   // never walk while carrying a ball
+    placeStackedBall(b, t);
     updateActionBar();
     return;
   }
@@ -463,7 +583,10 @@ function placeStackedBall(ball, target) {
       breakSnowman(s, 'heavy'); dropBall(ball, true); return;
     }
     s.layers.push({ r: ball.r, seed: ball.seed, off: rand(-5, 5) });
+    if (!s.decor) s.decor = defaultDecor(s.layers.length);
+    if (s.layers.length === 3 && s.decor.hat === 'earmuff') s.decor.hat = 'tophat';
     s.snowLoad = Math.max(0, s.snowLoad - 0.15);
+    state.stats.snowmen++; onSnowmanBuilt(s); submitScoreSoon();
     removeBall(ball);
     syncEntity(snowmanState(s), 'snowman');
     sfx.stack(); addScore(s.layers.length >= 3 ? 30 : 20);
@@ -471,8 +594,10 @@ function placeStackedBall(ball, target) {
   } else if (target.kind === 'base') {
     const base = target.b;
     const s = { id: uid(), x: base.x, seed: base.seed, snowLoad: 0, blink: rand(1, 4), wave: 0,
+      decor: defaultDecor(2),
       layers: [{ r: base.r, seed: base.seed, off: 0 },
                { r: ball.r, seed: ball.seed, off: rand(-5, 5) }] };
+    state.stats.snowmen++; onSnowmanBuilt(s); submitScoreSoon();
     removeBall(base); removeBall(ball);
     snowmen.push(s); syncEntity(snowmanState(s), 'snowman');
     sfx.stack(); addScore(20); toast('🎧 Chubby earmuff snowman!');
@@ -511,6 +636,10 @@ canvas.addEventListener('pointerdown', e => {
   pointer.worldX = screenToWorld(lx);
   if (state.mode === 'menu') return;
   if (player.carry) {          // hold + aim with cursor; release stacks or throws
+    if (Math.abs(player.x - IGLOO_X) < 240 &&
+        Math.abs(pointer.worldX - IGLOO_X) < 150 && igloo.blocks < IGLOO_MAX) {
+      addIglooBlock(); return;
+    }
     player.aiming = true; player.action = null;
     return;
   }
@@ -545,6 +674,7 @@ canvas.addEventListener('pointermove', e => {
   const lx = toLogicalX(e.clientX), ly = toLogicalY(e.clientY);
   pointer.x = lx; pointer.y = ly;
   pointer.worldX = screenToWorld(lx);
+  kbControl = false; kbHandLift = null;   // pointer takes over from keyboard
   if (!pointer.down) return;
   pointer.moved += Math.abs(lx - pointer.lastX);
   if (pointer.panning) {
@@ -611,7 +741,7 @@ function rollBallTo(b, targetX) {
 function pickUpBall(b) {
   b.state = 'held'; b.vx = b.vy = 0; b.owner = 'me';
   player.carry = b; player.action = null;
-  player.velX = 0; player.speed = 0;   // ball in hand = character stops
+  // carrying does not stop you: keep walking with the ball in hand
   sfx.pickup(); syncEntity(ballState(b), 'ball');
   updateActionBar();
 }
@@ -656,7 +786,7 @@ function doThrow() {
   const { vx, vy, handX, handY } = throwVelocity();
   b.x = handX; b.y = handY; b.vx = vx; b.vy = vy;
   b.state = 'flying'; b.owner = 'me'; b.spin = clamp(vx * 0.012, -9, 9);
-  player.carry = null; player.throwAnim = 0.45;
+  player.carry = null; player.throwAnim = 0.45; state.stats.throws++;
   player.facing = vx >= 0 ? 1 : -1;
   sfx.throwIt(); syncEntity(ballState(b), 'ball');
   updateActionBar();
@@ -665,7 +795,7 @@ function doStack() {
   const b = player.carry; if (!b) return;
   const target = stackTarget();
   if (Math.abs(player.x - target.x) > STACK_REACH) {
-    toast('⛄ Come near the snowman/ball to stack — you stop while holding a ball');
+    toast('⛄ Walk near the snowman/ball to stack');
     return;
   }
   placeStackedBall(b, target);
@@ -703,15 +833,36 @@ function updateActionBar() {
   document.getElementById('btnDrop').disabled = !player.carry;
   document.getElementById('btnPick').disabled = !!player.carry;
   hint.textContent = player.carry
-    ? 'You stop while holding a ball 🖐️ · near a snowman/ball, click it = stack ⛄ · far: hold, aim (black dotted line), release = throw 🎯'
-    : 'Drag on the ground snow to roll a ball ❄️';
+    ? 'Walk with the ball 🖐️ · click-hold = black dotted throw line, release = throw 🎯 · near a snowman/ball, click it = stack ⛄ · W/S = hand height'
+    : 'Drag on the ground snow to roll a ball ❄️ · A/D or ←/→ to walk';
+}
+const KEYMAP = { KeyA: 'left', ArrowLeft: 'left', KeyD: 'right', ArrowRight: 'right',
+                 KeyW: 'up', ArrowUp: 'up', KeyS: 'down', ArrowDown: 'down' };
+function typingInField(e) {
+  const t = e.target;
+  return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' ||
+               t.tagName === 'SELECT' || t.isContentEditable);
 }
 window.addEventListener('keydown', e => {
-  if (state.mode === 'menu') return;
+  if (typingInField(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+  const dir = KEYMAP[e.code];
+  if (dir) {                       // WASD / arrows: walk + hand height
+    e.preventDefault();            // arrows must not scroll the page
+    keys[dir] = true; kbControl = true;
+    return;
+  }
+  if (state.mode === 'menu' || e.repeat) return;
   if (e.code === 'Space') { e.preventDefault(); doAction(); }
   else if (e.key === 't' || e.key === 'T') setMode('throw');
   else if (e.key === 'b' || e.key === 'B') setMode('stack');
   else if (e.key === 'x' || e.key === 'X') doDrop();
+});
+window.addEventListener('keyup', e => {
+  const dir = KEYMAP[e.code];
+  if (dir) { keys[dir] = false; if (!typingInField(e)) e.preventDefault(); }
+});
+window.addEventListener('blur', () => {   // never leave a key stuck down
+  keys.left = keys.right = keys.up = keys.down = false;
 });
 
 /* ---------- bots (secret bot lobby, simulated locally) ---------- */
@@ -721,7 +872,7 @@ function spawnBots() {
     { name: 'Rafi', avatar: { character: 'fox', hat: 'beanie', scarf: '#22a94b', coat: '#e63b2e' } },
     { name: 'Tuku', avatar: { character: 'bunny', hat: 'santa', scarf: '#f59e0b', coat: '#14b8a6' } },
   ];
-  bots = defs.map((d, i) => ({ id: 'bot' + i, name: d.name, avatar: d.avatar,
+  bots = defs.map((d, i) => ({ id: 'bot' + i, name: d.name, avatar: d.avatar, team: i % 2 ? 'blue' : 'red',
     x: 800 + i * 520, facing: 1, pose: 'idle', walkPhase: rand(0, 6),
     carry: null, rolling: null, think: rand(0.5, 2), targetX: 800 + i * 520,
     react: null, reactT: 0, bubble: '', bubbleT: 0, hitCooldown: 0, throwAnim: 0 }));
@@ -826,7 +977,7 @@ function botPlace(bot, target) {
     ball.y = groundY(ball.x) - ball.r * 0.82; ball.vx = ball.vy = 0;
   } else if (target.kind === 'base') {
     const s = { id: uid(), x: target.b.x, seed: target.b.seed, snowLoad: 0,
-      blink: rand(1, 4), wave: 0,
+      blink: rand(1, 4), wave: 0, decor: defaultDecor(2),
       layers: [{ r: target.b.r, seed: target.b.seed, off: 0 },
                { r: ball.r, seed: ball.seed, off: rand(-5, 5) }] };
     balls = balls.filter(x => x.id !== target.b.id && x.id !== ball.id);
@@ -863,6 +1014,8 @@ function update(dt) {
   }
 
   updatePlayer(dt);
+  updatePet(dt);
+  updateMini(dt);
   for (const bot of bots) updateBot(bot, dt);
   for (const p of getRemote()) {
     p.x = lerp(p.x, p.tx ?? p.x, Math.min(1, dt * 10));
@@ -900,14 +1053,18 @@ function updatePlayer(dt) {
   player.bubbleT = Math.max(0, player.bubbleT - dt);
   player.throwAnim = Math.max(0, player.throwAnim - dt);
 
-  let targetX = null;
-  if (player.carry) {
-    // Ball in hand = character stops. No walking while carrying, ever:
-    // stack by clicking near the snowman/base, or throw from where you stand.
+  const kbDir = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+  const MAX_WALK = 165;                     // was 245 — calmer pace
+  let targetX = null, kbDesired = null;
+  if (player.aiming) {
+    // Press-hold aiming: plant your feet so the target does not collapse
+    // (the black dotted line only exists in this state, never before).
     player.action = null;
-    player.velX = 0; player.speed = 0;
     if (pointer.worldX !== player.x)
       player.facing = pointer.worldX >= player.x ? 1 : -1;
+  } else if (kbDir && !player.rolling && state.mode !== 'menu') {
+    player.action = null;                   // keyboard overrides walk-to-pickup
+    kbDesired = kbDir * MAX_WALK;
   } else if (player.action) {
     const a = player.action;
     targetX = a.ball.x;                       // walk to pick up (empty hands)
@@ -916,44 +1073,68 @@ function updatePlayer(dt) {
       player.action = null; updateActionBar();
       targetX = null;
     }
-  } else if (!player.rolling && state.mode !== 'menu') {
+  } else if (!player.rolling && state.mode !== 'menu' && !kbControl) {
     targetX = clamp(pointer.worldX, 60, WORLD_W - 60);
   }
-  if (targetX !== null) {
+  if (targetX !== null || kbDesired !== null) {
     // slower, smoother walking: ease in/out, speed scales with distance
-    const dx = targetX - player.x;
-    const MAX_WALK = 165;                     // was 245 — calmer pace
-    const desired = Math.abs(dx) <= 8 ? 0 : clamp(dx * 2.1, -MAX_WALK, MAX_WALK);
-    player.velX = lerp(player.velX || 0, desired, 1 - Math.exp(-dt * 5.5));
+    const dx = targetX !== null ? targetX - player.x : 0;
+    const desired = kbDesired !== null ? kbDesired
+      : Math.abs(dx) <= 8 ? 0 : clamp(dx * 2.1, -MAX_WALK, MAX_WALK);
+    // frozen lake: slippery — slow to accelerate, slides when stopping
+    const grip = onLake(player.x) ? 1.1 : 5.5;
+    player.velX = lerp(player.velX || 0, desired, 1 - Math.exp(-dt * grip));
+    if (onLake(player.x) && player.speed > 60 && Math.random() < dt * 6) crunch(0.02);
     if (Math.abs(desired) < 1 && Math.abs(player.velX) < 4) player.velX = 0;
     player.x = clamp(player.x + player.velX * dt, 60, WORLD_W - 60);
     player.speed = Math.abs(player.velX);
     if (player.speed > 10) {
       player.facing = player.velX >= 0 ? 1 : -1;
+      const prevPhase = player.walkPhase;
       player.walkPhase += dt * (3.5 + player.speed * 0.038);
+      if (Math.floor(prevPhase / Math.PI) !== Math.floor(player.walkPhase / Math.PI))
+        crunch(0.035);
     }
-  } else if (!player.carry) {
-    player.velX = lerp(player.velX || 0, 0, 1 - Math.exp(-dt * 8));
+  } else {
+    player.velX = lerp(player.velX || 0, 0,
+      1 - Math.exp(-dt * (onLake(player.x) ? 0.55 : 8)));  // ice slide
     if (Math.abs(player.velX) < 4) player.velX = 0;
     player.speed = Math.abs(player.velX);
   }
 
   if (player.rolling) player.pose = 'crouch';
   else if (player.throwAnim > 0) player.pose = 'throw';
-  else if (player.carry) player.pose = 'carry';   // stands still holding ball
+  else if (player.carry)
+    player.pose = player.speed > 10 ? 'carrywalk' : 'carry';
   else if (player.speed > 0) player.pose = 'walk';
   else player.pose = 'idle';
 
   if (player.carry) {
     const b = player.carry;
     const gy = groundY(player.x);
-    // cursor height -> hand height, capped a little above the head
-    let targetLift = clamp(gy - pointer.y, HAND_LOW, handMaxLift(b));
-    // stacking: near a snowman/base with cursor raised, reach its top
+    // stacking: near a snowman/base, the hand may reach its top
     const cand = cursorStackCandidate();
-    if (cand && Math.abs(player.x - cand.x) <= STACK_REACH) {
-      const topLift = gy - stackTopY(cand) + b.r * 0.55;
-      targetLift = clamp(Math.max(targetLift, topLift), HAND_LOW, 198);
+    const stackLift = (cand && Math.abs(player.x - cand.x) <= STACK_REACH)
+      ? clamp(gy - stackTopY(cand) + b.r * 0.55, HAND_LOW, 198) : null;
+    const cap = stackLift !== null
+      ? Math.max(handMaxLift(b), stackLift) : handMaxLift(b);
+    // W/S or ↑/↓ raise/lower the held ball (same caps as the cursor)
+    if (keys.up || keys.down) {
+      if (kbHandLift === null) kbHandLift = player.handLift || 96;
+      kbHandLift = clamp(kbHandLift + (keys.up ? 1 : -1) * 125 * dt,
+                         HAND_LOW, cap);
+    }
+    let targetLift;
+    if (kbHandLift !== null) {
+      targetLift = clamp(kbHandLift, HAND_LOW, cap);
+      // press-holding to stack still stretches the hand to the top
+      if (player.aiming && stackLift !== null)
+        targetLift = Math.max(targetLift, stackLift);
+    } else {
+      // cursor height -> hand height, capped a little above the head
+      targetLift = clamp(gy - pointer.y, HAND_LOW, handMaxLift(b));
+      if (stackLift !== null)
+        targetLift = clamp(Math.max(targetLift, stackLift), HAND_LOW, 198);
     }
     player.handLift = lerp(player.handLift || 96, targetLift, Math.min(1, dt * 7));
     const reach = clamp((player.handLift - 90) / 60, 0, 1);
@@ -961,6 +1142,7 @@ function updatePlayer(dt) {
     b.y = gy - player.handLift - b.r * 0.25
         + Math.sin(player.walkPhase * 2) * (player.speed > 0 ? 2.5 : 0.8);
   } else {
+    kbHandLift = null;   // ball left the hand: cursor drives height again
     player.handLift = lerp(player.handLift || 96, 96, Math.min(1, dt * 5));
   }
   // brush snow off snowmen with cursor
@@ -1020,12 +1202,13 @@ function updateBalls(dt, wm) {
         }
       }
       if (b.x < 30 || b.x > WORLD_W - 30) { b.vx *= -0.5; b.x = clamp(b.x, 30, WORLD_W - 30); }
-      checkBallHits(b);
+      checkTargetHit(b);
+      if (b.state === 'flying') checkBallHits(b);
     } else if (b.state === 'loose') {
       const gy = groundY(b.x) - b.r * 0.82;
       if (Math.abs(b.vx) > 6) {
         b.vx += -groundSlope(b.x) * 620 * dt;                 // downhill roll
-        b.vx -= b.vx * 1.6 * dt;                              // rolling friction
+        b.vx -= b.vx * (onLake(b.x) ? 0.12 : 1.6) * dt;      // ice = slippery
         b.x += b.vx * dt;
         const c = colAt(b.x);                                  // scoop as it rolls
         const take = Math.min(snowDepth[c] - 5, Math.abs(b.vx) * dt * 0.1);
@@ -1049,16 +1232,23 @@ function checkBallHits(b) {
   const targets = [];
   if (b.owner !== 'me') targets.push({ who: 'me', x: player.x, react: reactPlayer });
   for (const bot of bots)
-    if (b.owner !== bot.id) targets.push({ who: bot.id, x: bot.x, react: () => reactBot(bot) });
+    if (b.owner !== bot.id) targets.push({ who: bot.id, x: bot.x, team: bot.team, react: () => reactBot(bot) });
   for (const p of getRemote())
-    if (b.owner !== p.id) targets.push({ who: p.id, x: p.x, react: () => {
+    if (b.owner !== p.id) targets.push({ who: p.id, x: p.x, team: p.team, react: () => {
       if (b.owner === 'me') { netSend({ type: 'hit', targetId: p.id }); addScore(15); }
     }});
   for (const t of targets) {
     const ty = groundY(t.x) - 82;
     if (Math.hypot(b.x - t.x, b.y - ty) < b.r + 30) {
       t.react();
-      if (b.owner === 'me' && t.who !== 'me') addScore(15);
+      if (b.owner === 'me' && t.who !== 'me') {
+        addScore(15); state.stats.hits++; submitScoreSoon();
+        if (state.teamMode && t.team && t.team !== player.team) {
+          if (state.mode !== 'multi') state.teamScores[player.team]++;
+          updateEventChip();
+          toast('🎯 Team ' + player.team + ' scores!');
+        }
+      }
       for (let i = 0; i < 12; i++) chunks.push({ x: b.x, y: b.y,
         vx: rand(-170, 170), vy: rand(-240, 20), r: rand(2, 6),
         seed: (Math.random() * 1e9) | 0, life: 0.8 });
@@ -1101,6 +1291,419 @@ function updateFlakes(dt, wm) {
     if (f.y > H + 6 || f.x < state.camX - 120 || f.x > state.camX + W + 120) {
       f.x = state.camX + rand(-80, W + 80); f.y = rand(-40, -5);
     }
+  }
+}
+
+/* ---------- pet (penguin / fox) ---------- */
+const pet = { kind: 'penguin', x: 1240, facing: 1, hop: 0, state: 'follow',
+              fetchBall: null, carryBall: null, think: 3 };
+function togglePet() {
+  pet.kind = pet.kind === 'penguin' ? 'fox' : 'penguin';
+  $('btnPet').textContent = pet.kind === 'penguin' ? '🐧' : '🦊';
+  toast(pet.kind === 'penguin' ? '🐧 Penguin pet!' : '🦊 Fox pet!');
+  sfx.pop();
+}
+function updatePet(dt) {
+  if (state.mode === 'menu') return;
+  pet.hop += dt * (pet.state === 'follow' && Math.abs(player.x - pet.x) < 70 ? 2.2 : 9);
+  pet.think -= dt;
+  let targetX = player.x - player.facing * 64;
+  if (pet.state === 'follow' && pet.think <= 0 && !player.carry) {
+    pet.think = rand(4, 9);
+    // occasionally fetch a loose ball for you
+    let best = null, bestD = 620;
+    for (const b of balls) {
+      if (b.state !== 'loose' || b.r > 40) continue;
+      const d = Math.abs(b.x - pet.x);
+      if (d < bestD) { bestD = d; best = b; }
+    }
+    if (best) { pet.state = 'fetch'; pet.fetchBall = best; }
+  } else if (pet.state === 'fetch') {
+    const b = pet.fetchBall;
+    if (!b || b.state !== 'loose') { pet.state = 'follow'; pet.fetchBall = null; }
+    else {
+      targetX = b.x;
+      if (Math.abs(b.x - pet.x) < 26) {
+        b.state = 'held'; b.owner = 'pet'; pet.carryBall = b;
+        pet.fetchBall = null; pet.state = 'return';
+      }
+    }
+  } else if (pet.state === 'return') {
+    targetX = player.x - player.facing * 52;
+    if (pet.carryBall) {
+      pet.carryBall.x = pet.x + pet.facing * 14;
+      pet.carryBall.y = groundY(pet.x) - 34;
+    }
+    if (Math.abs(player.x - pet.x) < 78) {
+      if (pet.carryBall) {
+        const b = pet.carryBall; pet.carryBall = null;
+        b.state = 'loose'; b.owner = 'me';
+        b.x = player.x - player.facing * 44;
+        b.y = groundY(b.x) - b.r * 0.82; b.vx = b.vy = 0;
+        syncEntity(ballState(b), 'ball');
+        toast('🐾 Your pet fetched a snowball!');
+        sfx.pickup();
+      }
+      pet.state = 'follow'; pet.think = rand(5, 10);
+    }
+  }
+  const dx = targetX - pet.x;
+  const sp = pet.state === 'follow' ? 210 : 260;
+  if (Math.abs(dx) > 6) {
+    pet.x += clamp(dx, -sp * dt, sp * dt);
+    pet.facing = dx >= 0 ? 1 : -1;
+  }
+  pet.x = clamp(pet.x, 50, WORLD_W - 50);
+}
+function drawPet(c) {
+  // c = {x, kind, facing} — own pet or a remote player's
+  const x = c.x - state.camX;
+  if (x < -70 || x > W + 70) return;
+  const gy = groundY(c.x);
+  const hop = Math.abs(Math.sin(c.hop || state.time * 6)) * 5;
+  drawShadow(c.x, gy + 2, 20, 0.18);
+  ctx.save(); ctx.translate(x, gy - hop); ctx.scale(c.facing || 1, 1);
+  if (c.kind === 'fox') {
+    ctx.fillStyle = '#e8762b';
+    ctx.beginPath(); ctx.ellipse(0, -17, 21, 13, 0, 0, TAU); ctx.fill();   // body
+    ctx.beginPath(); ctx.arc(17, -30, 11, 0, TAU); ctx.fill();            // head
+    for (const s of [-1, 1]) {                                            // ears
+      ctx.beginPath(); ctx.moveTo(11 + s * 5, -38); ctx.lineTo(14 + s * 6, -50);
+      ctx.lineTo(19 + s * 5, -38); ctx.closePath(); ctx.fill();
+    }
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.ellipse(22, -26, 7, 5, 0, 0, TAU); ctx.fill();   // muzzle
+    ctx.beginPath(); ctx.ellipse(-24, -20, 13, 7, -0.6, 0, TAU); ctx.fill(); // tail tip
+    ctx.fillStyle = '#26324a';
+    ctx.beginPath(); ctx.arc(20, -32, 2.2, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.arc(28, -27, 2.4, 0, TAU); ctx.fill();
+    ctx.fillRect(-14, -8, 6, 8); ctx.fillRect(8, -8, 6, 8);
+  } else {  // penguin
+    ctx.fillStyle = '#26324a';
+    ctx.beginPath(); ctx.ellipse(0, -22, 15, 22, 0.06, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.ellipse(3, -18, 9.5, 15, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#26324a';
+    ctx.beginPath(); ctx.ellipse(-14, -24, 5, 13, 0.5, 0, TAU); ctx.fill(); // flipper
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath(); ctx.moveTo(11, -38); ctx.lineTo(21, -35); ctx.lineTo(11, -32);
+    ctx.closePath(); ctx.fill();                                            // beak
+    ctx.beginPath(); ctx.ellipse(-5, -2, 7, 3, 0, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(8, -2, 7, 3, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#e63b2e';                                              // scarf
+    ctx.beginPath(); ctx.ellipse(1, -40, 11, 4.5, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(7, -43, 3.4, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#26324a';
+    ctx.beginPath(); ctx.arc(7.8, -43, 1.8, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* ---------- igloo ---------- */
+const IGLOO_MAX = 12;
+const igloo = { blocks: 0 };
+function addIglooBlock() {
+  if (!player.carry) { toast('🧊 Carry a snowball to the igloo spot first!'); return; }
+  if (Math.abs(player.x - IGLOO_X) > 300) {
+    toast('🛖 Igloo spot is near the middle — carry the ball there!'); return;
+  }
+  if (igloo.blocks >= IGLOO_MAX) { toast('🛖 Igloo already finished!'); return; }
+  removeBall(player.carry); player.carry = null;
+  igloo.blocks++;
+  state.stats.igloo++; addScore(10); sfx.stack(); submitScoreSoon();
+  if (igloo.blocks >= IGLOO_MAX) {
+    addScore(50); toast('🛖 Igloo complete! +50');
+    netSend({ type: 'event', kind: 'igloo_done' });
+  } else toast('🧊 Igloo block ' + igloo.blocks + '/' + IGLOO_MAX);
+  updateActionBar();
+}
+function drawIgloo() {
+  const x = IGLOO_X - state.camX;
+  if (x < -260 || x > W + 260) return;
+  const gy = groundY(IGLOO_X);
+  // build-spot marker
+  ctx.strokeStyle = 'rgba(29,143,224,.55)'; ctx.lineWidth = 3;
+  ctx.setLineDash([8, 8]);
+  ctx.beginPath(); ctx.ellipse(x, gy + 4, 118, 18, 0, 0, TAU); ctx.stroke();
+  ctx.setLineDash([]);
+  if (igloo.blocks === 0) {
+    ctx.font = '700 15px Fredoka, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(38,50,74,.75)';
+    ctx.fillText('🛖 igloo spot — bring snowballs!', x, gy - 16);
+    return;
+  }
+  drawShadow(IGLOO_X, gy + 3, 104, 0.16);
+  const rows = [5, 4, 3];   // blocks per row, dome shape
+  let placed = 0;
+  for (let row = 0; row < 3; row++) {
+    const n = rows[row], bw = 46 - row * 6, bh = 30;
+    const totalW = n * bw;
+    for (let i = 0; i < n && placed < igloo.blocks; i++, placed++) {
+      const bx = x - totalW / 2 + i * bw + (row % 2) * 8;
+      const by = gy - (row + 1) * bh;
+      ctx.fillStyle = row % 2 ? '#e8f2fc' : '#f7fbff';
+      ctx.strokeStyle = 'rgba(120,160,205,.8)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.roundRect(bx + 1.5, by + 1.5, bw - 3, bh - 3, 9);
+      ctx.fill(); ctx.stroke();
+    }
+  }
+  if (igloo.blocks >= IGLOO_MAX) {   // entrance tunnel
+    ctx.fillStyle = '#dcebf8';
+    ctx.beginPath(); ctx.ellipse(x + 92, gy - 20, 34, 24, 0, Math.PI, TAU); ctx.fill();
+    ctx.fillStyle = '#33506e';
+    ctx.beginPath(); ctx.ellipse(x + 98, gy - 14, 17, 15, 0, Math.PI, TAU); ctx.fill();
+    ctx.fillStyle = 'rgba(255,220,150,.9)';
+    ctx.beginPath(); ctx.arc(x - 30, gy - 62, 6, 0, TAU); ctx.fill();
+  }
+}
+
+/* ---------- mini-games: target throw / snowman race / team fight ---------- */
+const mini = { target: null, targetT: 0, race: null };
+function spawnTarget() {
+  const x = clamp(player.x + rand(-520, 520), 140, WORLD_W - 140);
+  mini.target = { x, y: groundY(x) - rand(90, 210), r: 44 };
+}
+function startTargetGame() {
+  mini.targetT = 60; spawnTarget();
+  toast('🎯 Target throw! Hit the rings — centre = 30 pts');
+  netSend({ type: 'event', kind: 'target_start' });
+  updateEventChip();
+}
+function checkTargetHit(b) {
+  if (!mini.target || mini.targetT <= 0 || b.owner !== 'me' || b.state !== 'flying') return;
+  const t = mini.target;
+  const d = Math.hypot(b.x - t.x, b.y - t.y);
+  if (d < t.r) {
+    const pts = d < t.r * 0.34 ? 30 : d < t.r * 0.67 ? 20 : 10;
+    addScore(pts); state.stats.target += pts; submitScoreSoon();
+    toast('🎯 +' + pts + (pts === 30 ? ' Bullseye!' : ''));
+    sfx.stack();
+    for (let i = 0; i < 10; i++) chunks.push({ x: t.x, y: t.y,
+      vx: rand(-160, 160), vy: rand(-200, 40), r: rand(2, 5),
+      seed: (Math.random() * 1e9) | 0, life: 0.8 });
+    crumbleBall(b);
+    spawnTarget();
+  }
+}
+function drawTarget() {
+  if (!mini.target || mini.targetT <= 0) return;
+  const t = mini.target, x = t.x - state.camX;
+  if (x < -90 || x > W + 90) return;
+  const bob = Math.sin(state.time * 2.4) * 6;
+  const rings = [['#e63b2e', 1], ['#ffffff', 0.67], ['#e63b2e', 0.34]];
+  for (const [col, f] of rings) {
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(x, t.y + bob, t.r * f, 0, TAU); ctx.fill();
+  }
+  ctx.strokeStyle = 'rgba(38,50,74,.6)'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(x, t.y + bob, t.r, 0, TAU); ctx.stroke();
+}
+function startRace() {
+  mini.race = { t: 0, done: false,
+    botP: bots.map(() => rand(0.75, 1.05)) };   // bot pace (layers/sec-ish)
+  toast('⛄ Race! First to finish a 3-ball snowman wins!');
+  netSend({ type: 'event', kind: 'race_start' });
+  updateEventChip();
+}
+function onSnowmanBuilt(s) {
+  if (mini.race && !mini.race.done && s.layers.length >= 3) {
+    mini.race.done = true;
+    const secs = mini.race.t.toFixed(1);
+    addScore(60); toast('🏆 You win the snowman race in ' + secs + 's! +60');
+    netSend({ type: 'event', kind: 'race_finish' });
+    mini.race = null; updateEventChip();
+  }
+}
+function updateMini(dt) {
+  if (mini.targetT > 0) {
+    mini.targetT -= dt;
+    if (mini.targetT <= 0) { mini.target = null; toast('🎯 Target throw finished!'); }
+    updateEventChip();
+  }
+  if (mini.race && !mini.race.done) {
+    mini.race.t += dt;
+    // bots race too: if a bot completes a 3-ball snowman first, they win
+    for (let i = 0; i < bots.length; i++) {
+      if (mini.race.t * mini.race.botP[i] > 46 && Math.random() < dt * 0.05) {
+        toast('⛄ ' + bots[i].name + ' finished their snowman first!');
+        mini.race = null; updateEventChip(); break;
+      }
+    }
+    if (mini.race && mini.race.t > 120) { mini.race = null; updateEventChip(); }
+    else if (mini.race) updateEventChip();
+  }
+}
+function toggleTeamMode() {
+  state.teamMode = !state.teamMode;
+  $('btnTeam').textContent = '🔴🔵 Team snow fight: ' + (state.teamMode ? 'ON' : 'OFF');
+  if (state.teamMode) {
+    if (state.mode !== 'multi') state.teamScores = { red: 0, blue: 0 };
+    toast('🔴 You are team ' + player.team + ' — hit the other team to score!');
+  }
+  updateEventChip();
+}
+let eventChipKey = '';
+function updateEventChip() {
+  const chip = $('eventChip');
+  let txt = '';
+  if (mini.targetT > 0) txt = '🎯 ' + Math.ceil(mini.targetT) + 's';
+  if (mini.race) txt += (txt ? ' · ' : '') + '⛄ race ' + mini.race.t.toFixed(0) + 's';
+  if (state.teamMode)
+    txt += (txt ? ' · ' : '') + '🔴 ' + state.teamScores.red +
+           ' — 🔵 ' + state.teamScores.blue;
+  if (txt === eventChipKey) return;      // DOM writes only on change
+  eventChipKey = txt;
+  chip.textContent = txt;
+  chip.classList.toggle('hidden', !txt);
+}
+
+/* ---------- chat + emoji ---------- */
+const EMOJIS = ['❄️', '⛄', '🎯', '😂', '🥶', '👍', '❤️', '🔥'];
+let lastChatSend = 0;
+function chatLog(name, text, mine = false) {
+  const log = $('chatLog');
+  const div = document.createElement('div');
+  div.textContent = (mine ? 'You' : name) + ': ' + text;
+  if (mine) div.style.color = '#7ee787';
+  log.appendChild(div);
+  while (log.children.length > 30) log.removeChild(log.firstChild);
+  log.scrollTop = log.scrollHeight;
+}
+function sayBubble(who, text) {
+  who.bubble = text; who.bubbleT = 2.6;
+}
+function sendChat() {
+  const inp = $('chatInput');
+  const text = inp.value.trim().slice(0, 140);
+  if (!text) return;
+  const now = performance.now();
+  if (now - lastChatSend < 800) { toast('💬 Slow down a little!'); return; }
+  lastChatSend = now;
+  inp.value = '';
+  chatLog(player.name, text, true);
+  sayBubble(player, text.length > 26 ? text.slice(0, 26) + '…' : text);
+  if (state.mode === 'multi') netSend({ type: 'chat', text });
+  else if (bots.length) {   // bots answer in the bot lobby / solo
+    const bot = bots[(Math.random() * bots.length) | 0];
+    setTimeout(() => { sayBubble(bot, EMOJIS[(Math.random() * EMOJIS.length) | 0]);
+                       chatLog(bot.name, '❄️'); }, 700);
+  }
+}
+function sendEmoji(e) {
+  const now = performance.now();
+  if (now - lastChatSend < 800) return;
+  lastChatSend = now;
+  sayBubble(player, e);
+  chatLog(player.name, e, true);
+  if (state.mode === 'multi') netSend({ type: 'emoji', text: e });
+}
+
+/* ---------- leaderboard + daily challenge ---------- */
+let lastScoreSubmit = 0, dailyInfo = null;
+function dailyProgress() {
+  if (!dailyInfo) return 0;
+  const k = dailyInfo.kind;
+  return k === 'score' ? state.score : (state.stats[k] || 0);
+}
+async function refreshBoard() {
+  try {
+    const r = await fetch('/leaderboard');
+    if (!r.ok) throw new Error('no board');
+    const data = await r.json();
+    dailyInfo = data.daily;
+    renderBoard(data);
+  } catch (e) {
+    $('boardList').textContent = '🏆 Leaderboard needs the Python server.';
+    $('dailyBox').textContent = '';
+  }
+}
+function renderBoard(data) {
+  const d = data.daily || dailyInfo;
+  if (d) {
+    const prog = Math.min(dailyProgress(), d.goal);
+    const badge = prog >= d.goal ? ' 🏅 Badge earned!' : '';
+    $('dailyBox').innerHTML = '';
+    const div = document.createElement('div');
+    div.textContent = '📅 Daily challenge: ' + d.label + ' (' + prog + '/' +
+                      d.goal + ') — reward ' + d.reward + ' pts' + badge;
+    $('dailyBox').appendChild(div);
+  }
+  const list = $('boardList');
+  list.innerHTML = '';
+  if (!data.entries || !data.entries.length) {
+    list.textContent = 'No scores yet today — be the first! ⭐';
+    return;
+  }
+  data.entries.forEach((e, i) => {
+    const div = document.createElement('div');
+    div.textContent = (i + 1) + '. ' + e.name + ' — ⭐' + e.score +
+      ' · 🎯' + (e.hits || 0) + ' hits · ⛄' + (e.snowmen || 0) +
+      (e.badge ? ' 🏅' : '');
+    list.appendChild(div);
+  });
+}
+async function submitScoreSoon() {
+  const now = performance.now();
+  if (now - lastScoreSubmit < 12000) return;   // throttled network
+  lastScoreSubmit = now;
+  try {
+    const r = await fetch('/score', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: player.name, score: state.score,
+        hits: state.stats.hits, snowmen: state.stats.snowmen,
+        target: state.stats.target, igloo: state.stats.igloo }) });
+    if (r.ok) {
+      const data = await r.json();
+      dailyInfo = data.daily;
+      if (data.badge && !submitScoreSoon.badgeShown) {
+        submitScoreSoon.badgeShown = true;
+        toast('🏅 Daily challenge complete — badge earned!');
+      }
+    }
+  } catch (e) { /* offline / file:// — leaderboard just stays quiet */ }
+}
+
+/* ---------- photo ---------- */
+function takePhoto() {
+  render();   // fresh frame, then download the canvas as PNG
+  const done = url => {
+    const a = document.createElement('a');
+    a.href = url; a.download = 'snowy-day.png';
+    document.body.appendChild(a); a.click(); a.remove();
+    toast('📸 Photo saved!');
+  };
+  if (canvas.toBlob) canvas.toBlob(b => done(URL.createObjectURL(b)), 'image/png');
+  else done(canvas.toDataURL('image/png'));
+}
+
+/* ---------- areas drawing (lake / hill sign) ---------- */
+function drawAreas() {
+  // frozen lake surface
+  const lx0 = LAKE.x0 - state.camX, lx1 = LAKE.x1 - state.camX;
+  if (lx1 > -40 && lx0 < W + 40) {
+    const gy = groundY((LAKE.x0 + LAKE.x1) / 2);
+    ctx.fillStyle = 'rgba(165,215,245,.85)';
+    ctx.beginPath();
+    ctx.ellipse((lx0 + lx1) / 2, gy + 16, (lx1 - lx0) / 2, 30, 0, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 2;
+    ctx.beginPath();   // a few cheap cracks / skate marks, batched
+    for (let i = 0; i < 6; i++) {
+      const cx = lx0 + 40 + i * ((lx1 - lx0 - 80) / 5);
+      ctx.moveTo(cx - 26, gy + 8 + (i % 3) * 9);
+      ctx.quadraticCurveTo(cx, gy + 2 + (i % 3) * 9, cx + 30, gy + 10 + (i % 2) * 8);
+    }
+    ctx.stroke();
+    ctx.font = '700 14px Fredoka, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(38,80,120,.8)';
+    ctx.fillText('🧊 frozen lake — slippery!', (lx0 + lx1) / 2, gy - 8);
+  }
+  const hx = 300 - state.camX;
+  if (hx > -140 && hx < W + 140) {
+    ctx.font = '700 14px Fredoka, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(38,50,74,.7)';
+    ctx.fillText('⛰️ snowy hill', hx, groundY(300) - 14);
   }
 }
 
@@ -1711,6 +2314,11 @@ function drawCharacter(c, isMe) {
     else if (c.react === 'shake') shakeX = Math.sin(p * 28) * 4;
   }
   drawShadow(c.x, gy + 2, 34);
+  if (state.teamMode && c.team) {
+    ctx.strokeStyle = c.team === 'red' ? 'rgba(230,59,46,.9)' : 'rgba(29,143,224,.9)';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.ellipse(x, gy + 3, 30, 9, 0, 0, TAU); ctx.stroke();
+  }
   ctx.save();
   ctx.translate(x + shakeX, gy - bob - jumpY);
   ctx.rotate(lean + spin);
@@ -1899,6 +2507,7 @@ function drawSnowman(s) {
   });
   const top = centres[centres.length - 1];
   const twoBall = s.layers.length === 2;
+  const decor = s.decor || defaultDecor(s.layers.length);
   // stick arms (wave sometimes)
   ctx.strokeStyle = '#6b4423'; ctx.lineWidth = 5; ctx.lineCap = 'round';
   const mid = centres[Math.max(0, centres.length - 2)] || top;
@@ -1913,7 +2522,7 @@ function drawSnowman(s) {
     ctx.lineWidth = 5;
   }
   // scarf
-  const scarfCol = twoBall ? '#ec4899' : '#e63b2e';
+  const scarfCol = decor.scarf;
   ctx.fillStyle = scarfCol;
   ctx.beginPath(); ctx.ellipse(top.x, top.y + top.r * 0.72, top.r * 0.78, top.r * 0.24, 0, 0, TAU); ctx.fill();
   ctx.beginPath();
@@ -1937,24 +2546,64 @@ function drawSnowman(s) {
   const sleepy = phaseName() === 'night';
   for (const side of [-1, 1]) {
     const ex = top.x + side * top.r * 0.34 + lookX, ey = top.y - top.r * 0.22 + lookY;
-    ctx.fillStyle = '#1c2739';
-    ctx.beginPath();
-    ctx.ellipse(ex, ey, 4.6, blinking || sleepy ? 1.2 : 5.2, 0, 0, TAU); ctx.fill();
-    if (!blinking && !sleepy) {
+    if (decor.eyes === 'star' && !blinking) {
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      for (let k = 0; k < 10; k++) {
+        const a = -Math.PI / 2 + k * Math.PI / 5, rr = k % 2 ? 3 : 6.4;
+        const px2 = ex + Math.cos(a) * rr, py2 = ey + Math.sin(a) * rr;
+        if (k === 0) ctx.moveTo(px2, py2); else ctx.lineTo(px2, py2);
+      }
+      ctx.closePath(); ctx.fill();
+    } else if (decor.eyes === 'button') {
+      ctx.fillStyle = '#a855f7';
+      ctx.beginPath(); ctx.arc(ex, ey, 5.4, 0, TAU); ctx.fill();
       ctx.fillStyle = '#fff';
-      ctx.beginPath(); ctx.arc(ex + 1.6, ey - 1.8, 1.6, 0, TAU); ctx.fill();
+      for (const [ox, oy] of [[-1.8, -1.8], [1.8, -1.8], [-1.8, 1.8], [1.8, 1.8]]) {
+        ctx.beginPath(); ctx.arc(ex + ox, ey + oy, 1, 0, TAU); ctx.fill();
+      }
+    } else {
+      ctx.fillStyle = '#1c2739';
+      ctx.beginPath();
+      ctx.ellipse(ex, ey, 4.6,
+        blinking || sleepy || decor.eyes === 'sleepy' ? 1.2 : 5.2, 0, 0, TAU);
+      ctx.fill();
+      if (!blinking && !sleepy && decor.eyes !== 'sleepy') {
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.arc(ex + 1.6, ey - 1.8, 1.6, 0, TAU); ctx.fill();
+      }
     }
   }
   // carrot nose pointing toward cursor
   const noseA = Math.atan2(lookY * 2.2, 26 + lookX * 3);
   ctx.save(); ctx.translate(top.x + lookX, top.y + top.r * 0.08 + lookY);
   ctx.rotate(noseA);
-  ctx.fillStyle = '#f97316';
-  ctx.beginPath();
-  ctx.moveTo(0, -5.5); ctx.lineTo(top.r * 0.95, 0); ctx.lineTo(0, 5.5);
-  ctx.closePath(); ctx.fill();
-  ctx.strokeStyle = 'rgba(160,70,10,.6)'; ctx.lineWidth = 1.6;
-  ctx.beginPath(); ctx.moveTo(top.r * 0.3, -3.6); ctx.lineTo(top.r * 0.3, 3.6); ctx.stroke();
+  if (decor.nose === 'pinecone') {
+    ctx.fillStyle = '#7c4a21';
+    ctx.beginPath(); ctx.ellipse(top.r * 0.42, 0, top.r * 0.42, 7.5, 0, 0, TAU); ctx.fill();
+    ctx.strokeStyle = 'rgba(60,32,10,.8)'; ctx.lineWidth = 1.6;
+    for (const f of [0.18, 0.42, 0.66]) {
+      ctx.beginPath();
+      ctx.moveTo(top.r * f, -6); ctx.lineTo(top.r * f, 6); ctx.stroke();
+    }
+  } else if (decor.nose === 'stick') {
+    ctx.strokeStyle = '#6b4423'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(top.r * 1.05, -3); ctx.stroke();
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(top.r * 0.7, -2); ctx.lineTo(top.r * 0.9, -12); ctx.stroke();
+  } else if (decor.nose === 'berry') {
+    ctx.fillStyle = '#e63b2e';
+    ctx.beginPath(); ctx.arc(top.r * 0.4, 0, 8, 0, TAU); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.8)';
+    ctx.beginPath(); ctx.arc(top.r * 0.4 - 2.5, -2.5, 2.6, 0, TAU); ctx.fill();
+  } else {
+    ctx.fillStyle = '#f97316';
+    ctx.beginPath();
+    ctx.moveTo(0, -5.5); ctx.lineTo(top.r * 0.95, 0); ctx.lineTo(0, 5.5);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = 'rgba(160,70,10,.6)'; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(top.r * 0.3, -3.6); ctx.lineTo(top.r * 0.3, 3.6); ctx.stroke();
+  }
   ctx.restore();
   // smile
   ctx.strokeStyle = '#33415c'; ctx.lineWidth = 2.4; ctx.lineCap = 'round';
@@ -1964,7 +2613,7 @@ function drawSnowman(s) {
   ctx.beginPath(); ctx.arc(top.x - top.r * 0.52, top.y + top.r * 0.28, top.r * 0.16, 0, TAU); ctx.fill();
   ctx.beginPath(); ctx.arc(top.x + top.r * 0.55, top.y + top.r * 0.28, top.r * 0.16, 0, TAU); ctx.fill();
   // hat: earmuffs (2-ball) vs top hat (3-ball)
-  if (twoBall) {
+  if (decor.hat === 'earmuff') {
     ctx.strokeStyle = '#a855f7'; ctx.lineWidth = 7;
     ctx.beginPath(); ctx.arc(top.x, top.y - top.r * 0.12, top.r * 0.96,
                              Math.PI * 1.08, Math.PI * 1.92); ctx.stroke();
@@ -1975,7 +2624,41 @@ function drawSnowman(s) {
       ctx.beginPath(); ctx.arc(top.x + side * top.r * 0.94, top.y, top.r * 0.17, 0, TAU); ctx.fill();
       ctx.fillStyle = '#a855f7';
     }
-  } else if (s.layers.length >= 3) {
+  } else if (decor.hat === 'santa') {
+    ctx.fillStyle = '#e63b2e';
+    ctx.beginPath();
+    ctx.moveTo(top.x - top.r * 0.8, top.y - top.r * 0.55);
+    ctx.quadraticCurveTo(top.x - top.r * 0.2, top.y - top.r * 1.9,
+                         top.x + top.r * 0.85, top.y - top.r * 1.45);
+    ctx.quadraticCurveTo(top.x + top.r * 1.15, top.y - top.r * 1.05,
+                         top.x + top.r * 0.8, top.y - top.r * 0.62);
+    ctx.lineTo(top.x + top.r * 0.8, top.y - top.r * 0.55);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.ellipse(top.x, top.y - top.r * 0.6, top.r * 0.85, top.r * 0.18, 0, 0, TAU);
+    ctx.fill();
+    ctx.beginPath(); ctx.arc(top.x + top.r * 0.88, top.y - top.r * 0.95, top.r * 0.24, 0, TAU); ctx.fill();
+  } else if (decor.hat === 'beanie') {
+    ctx.fillStyle = decor.scarf;
+    ctx.beginPath(); ctx.arc(top.x, top.y - top.r * 0.28, top.r * 0.92, Math.PI, TAU); ctx.fill();
+    ctx.fillRect(top.x - top.r * 0.92, top.y - top.r * 0.42, top.r * 1.84, top.r * 0.3);
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(top.x, top.y - top.r * 1.22, top.r * 0.3, 0, TAU); ctx.fill();
+  } else if (decor.hat === 'crown') {
+    ctx.fillStyle = '#fbbf24';
+    const cw = top.r * 1.15, cy0 = top.y - top.r * 0.78;
+    ctx.beginPath();
+    ctx.moveTo(top.x - cw / 2, cy0);
+    for (let k = 0; k <= 4; k++) {
+      const px2 = top.x - cw / 2 + (cw / 4) * k;
+      ctx.lineTo(px2, cy0 - (k % 2 === 0 ? top.r * 0.62 : top.r * 0.28));
+      if (k < 4) ctx.lineTo(px2 + cw / 8, cy0 - top.r * 0.28);
+    }
+    ctx.lineTo(top.x + cw / 2, cy0); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#e63b2e';
+    ctx.beginPath(); ctx.arc(top.x, cy0 - top.r * 0.16, 4.5, 0, TAU); ctx.fill();
+  } else if (decor.hat === 'tophat') {
     ctx.save(); ctx.translate(top.x, top.y - top.r * 0.78); ctx.rotate(-0.07);
     ctx.fillStyle = '#26324a';
     ctx.fillRect(-top.r * 0.52, -top.r * 1.05, top.r * 1.04, top.r * 1.05);
@@ -2037,6 +2720,7 @@ function render() {
   drawMountains();
   drawForest();
   drawGround();
+  drawAreas();
   drawFence();
   drawCabin(640);
   drawDecorTree(1010);
@@ -2045,8 +2729,10 @@ function render() {
   drawPine(1620 - state.camX, groundY(1620) + 4, 1.9, phaseName() === 'night');
   drawPine(2320 - state.camX, groundY(2320) + 4, 2.2, phaseName() === 'night');
 
+  drawIgloo();
   for (const p of piles) drawPile(p);
   for (const s of snowmen) drawSnowman(s);
+  drawTarget();
 
   // stack landing ring (cursor stack position, or Stack mode button)
   const stackPos = (state.mode !== 'menu' && player.carry) ? inStackPosition() : null;
@@ -2071,10 +2757,10 @@ function render() {
     ctx.arc(rx, ry - player.carry.r * 0.55, player.carry.r * 0.92, 0, TAU);
     ctx.fill();
   }
-  // throw aim line: clear dotted trajectory while press-hold aiming
-  // (also in Throw mode), suppressed only in stack position
-  if (state.mode !== 'menu' && player.carry && !stackPos &&
-      (player.aiming || actionMode === 'throw')) {
+  // throw aim line: black dotted trajectory ONLY while press-hold aiming
+  // after a click — never while just carrying/walking — and suppressed
+  // in stack position
+  if (state.mode !== 'menu' && player.carry && !stackPos && player.aiming) {
     const { vx, vy, handX, handY } = throwVelocity();
     // black dotted line, clearly visible against the snow (thin white
     // halo keeps it readable against a dark sky); batched into 2 fills
@@ -2108,9 +2794,13 @@ function render() {
   }
 
   // characters behind held balls, then balls, then chunk particles
-  for (const p of getRemote()) drawCharacter(p, false);
+  for (const p of getRemote()) {
+    if (p.petKind) drawPet({ x: p.petX ?? p.x - 60, kind: p.petKind,
+                             facing: p.facing, hop: state.time * 6 });
+    drawCharacter(p, false);
+  }
   for (const bot of bots) drawCharacter(bot, false);
-  if (state.mode !== 'menu') drawCharacter(player, true);
+  if (state.mode !== 'menu') { drawPet(pet); drawCharacter(player, true); }
 
   for (const b of balls) {
     const x = b.x - state.camX;
@@ -2187,10 +2877,15 @@ function resetWorld() {
   balls = []; snowmen = []; piles = []; chunks = []; bots = [];
   remotePlayers = {}; remoteDirty = true; player.carry = null; player.rolling = null; player.action = null;
   snowDepth.fill(26); state.score = 0; state.combo = 0;
+  igloo.blocks = 0; mini.target = null; mini.targetT = 0; mini.race = null;
+  state.stats = { hits: 0, snowmen: 0, target: 0, igloo: 0, throws: 0 };
+  pet.x = player.x - 64; pet.state = 'follow'; pet.carryBall = null;
+  eventChipKey = ''; updateEventChip();
   $('scoreChip').textContent = '⭐ 0';
   // a starter base ball and one ambient snowman
   const b = newBall(1560, 0, 42); b.y = groundY(1560) - b.r * 0.82; balls.push(b);
-  snowmen.push({ id: uid(), x: 2050, seed: 4242, snowLoad: 0.1, blink: 2, wave: 0,
+  snowmen.push({ id: uid(), x: 1960, seed: 4242, snowLoad: 0.1, blink: 2, wave: 0,
+    decor: defaultDecor(3),
     layers: [{ r: 46, seed: 111, off: 0 }, { r: 34, seed: 222, off: 3 }, { r: 24, seed: 333, off: -2 }] });
 }
 function startSolo() {
@@ -2251,6 +2946,7 @@ $('btnMenu').onclick = () => {
 $('btnSound').onclick = () => {
   state.sound = !state.sound;
   $('btnSound').textContent = state.sound ? '🔊' : '🔇';
+  if (!state.sound && state.music) setMusic(false);
 };
 $('btnHelp').onclick = () => { $('menuHelp').classList.remove('hidden'); $('menuHelp').classList.add('flex'); };
 $('btnHelpClose').onclick = () => { $('menuHelp').classList.add('hidden'); $('menuHelp').classList.remove('flex'); };
@@ -2259,6 +2955,45 @@ $('modeStack').onclick = () => setMode('stack');
 $('btnAction').onclick = doAction;
 $('btnDrop').onclick = doDrop;
 $('btnPick').onclick = doPick;
+
+/* feature panels + buttons */
+function togglePanel(id) {
+  for (const pid of ['panelDecor', 'panelMini', 'panelBoard']) {
+    const el = $(pid);
+    if (pid === id) { el.classList.toggle('hidden'); el.classList.toggle('flex'); }
+    else { el.classList.add('hidden'); el.classList.remove('flex'); }
+  }
+}
+$('btnDecor').onclick = () => togglePanel('panelDecor');
+$('btnDecorClose').onclick = () => togglePanel('panelDecor');
+$('btnMini').onclick = () => togglePanel('panelMini');
+$('btnMiniClose').onclick = () => togglePanel('panelMini');
+$('btnBoard').onclick = () => { togglePanel('panelBoard'); refreshBoard(); };
+$('btnBoardClose').onclick = () => togglePanel('panelBoard');
+$('decHat').onclick = () => cycleDecor('hat');
+$('decScarf').onclick = () => cycleDecor('scarf');
+$('decEyes').onclick = () => cycleDecor('eyes');
+$('decNose').onclick = () => cycleDecor('nose');
+$('btnIgloo').onclick = addIglooBlock;
+$('btnPhoto').onclick = takePhoto;
+$('btnTarget').onclick = () => { startTargetGame(); togglePanel('panelMini'); };
+$('btnRace').onclick = () => { startRace(); togglePanel('panelMini'); };
+$('btnTeam').onclick = toggleTeamMode;
+$('btnMusic').onclick = () => setMusic(!state.music);
+$('btnPet').onclick = togglePet;
+$('btnChat').onclick = () => $('chatPanel').classList.toggle('hidden');
+$('chatSend').onclick = sendChat;
+$('chatInput').addEventListener('keydown', e => {
+  e.stopPropagation();
+  if (e.key === 'Enter') sendChat();
+});
+for (const e of EMOJIS) {
+  const b = document.createElement('button');
+  b.className = 'chip px-2 py-1 text-lg bg-slate-700';
+  b.textContent = e;
+  b.onclick = () => sendEmoji(e);
+  $('emojiRow').appendChild(b);
+}
 
 /* avatar picker */
 function buildPickers() {

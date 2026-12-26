@@ -9,6 +9,7 @@ Serves the static frontend and runs realtime multiplayer:
   per-room weather + day-cycle state.
 """
 import asyncio
+import datetime
 import json
 import os
 import random
@@ -17,7 +18,7 @@ import time
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -45,6 +46,7 @@ class Room:
         self.weather_changed_at = time.time()
         self.day_started_at = time.time() - random.uniform(0, 240)
         self.created_at = time.time()
+        self.team_scores = {"red": 0, "blue": 0}
 
     def public_players(self):
         return list(self.players.values())
@@ -52,6 +54,48 @@ class Room:
 
 rooms: dict[str, Room] = {}
 strangers_valleys: list[Room] = []
+
+# ---- leaderboard + daily challenge (lightweight JSON file) ----
+LEADERBOARD_PATH = Path(os.environ.get(
+    "LEADERBOARD_PATH", str(BASE / "leaderboard.json")))
+CHALLENGES = [
+    ("hits", 5, "Land 5 snowball hits"),
+    ("snowmen", 2, "Build 2 snowmen (2+ balls)"),
+    ("target", 60, "Score 60 target-throw points"),
+    ("score", 200, "Earn 200 points"),
+    ("igloo", 6, "Add 6 igloo blocks"),
+]
+def _today() -> str:
+    return datetime.date.today().isoformat()
+def daily_challenge() -> dict:
+    day = datetime.date.today()
+    kind, goal, label = CHALLENGES[day.toordinal() % len(CHALLENGES)]
+    return {"date": day.isoformat(), "kind": kind, "goal": goal,
+            "label": label, "reward": 100}
+def _load_board() -> dict:
+    try:
+        data = json.loads(LEADERBOARD_PATH.read_text())
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {"date": _today(), "entries": {}}
+board = _load_board()
+_board_dirty = False
+def _save_board():
+    global _board_dirty
+    if not _board_dirty:
+        return
+    _board_dirty = False
+    try:
+        LEADERBOARD_PATH.write_text(json.dumps(board))
+    except Exception:
+        pass  # read-only hosts: leaderboard still works in memory
+def board_view() -> dict:
+    entries = sorted(board["entries"].values(),
+                     key=lambda e: e.get("score", 0), reverse=True)[:10]
+    return {"date": board["date"], "entries": entries,
+            "daily": daily_challenge()}
 
 
 def new_room_code() -> str:
@@ -110,6 +154,51 @@ async def health():
             "players": sum(len(r.players) for r in rooms.values())}
 
 
+@app.get("/leaderboard")
+async def leaderboard():
+    if board["date"] != _today():
+        board["date"] = _today(); board["entries"] = {}
+    return board_view()
+
+
+@app.get("/daily")
+async def daily():
+    return daily_challenge()
+
+
+@app.post("/score")
+async def submit_score(req: Request):
+    """Throttled client-side; values clamped, best-of-day kept per name."""
+    global _board_dirty
+    try:
+        data = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False}, status_code=400)
+    if board["date"] != _today():
+        board["date"] = _today(); board["entries"] = {}
+    name = str(data.get("name") or "Snowy")[:20].strip() or "Snowy"
+    def num(key, cap):
+        try:
+            return max(0, min(cap, int(data.get(key) or 0)))
+        except Exception:
+            return 0
+    entry = board["entries"].get(name, {"name": name, "score": 0, "hits": 0,
+                                        "snowmen": 0, "target": 0,
+                                        "igloo": 0, "badge": False})
+    for key, cap in (("score", 100000), ("hits", 10000), ("snowmen", 1000),
+                     ("target", 100000), ("igloo", 10000)):
+        entry[key] = max(entry.get(key, 0), num(key, cap))
+    ch = daily_challenge()
+    progress = entry.get(ch["kind"], 0)
+    if progress >= ch["goal"]:
+        entry["badge"] = True
+    board["entries"][name] = entry
+    _board_dirty = True
+    _save_board()
+    return {"ok": True, "daily": ch, "progress": progress,
+            "badge": entry["badge"], **board_view()}
+
+
 @app.get("/")
 async def index():
     return FileResponse(STATIC / "index.html")
@@ -162,6 +251,7 @@ async def ws_endpoint(ws: WebSocket):
             "x": join.get("x", 1200),
             "pose": "idle",
             "facing": 1,
+            "team": "red" if len(room.players) % 2 == 0 else "blue",
         }
         room.players[player_id] = player
         room.sockets[player_id] = ws
@@ -175,10 +265,14 @@ async def ws_endpoint(ws: WebSocket):
             "players": room.public_players(),
             "entities": list(room.entities.values()),
             "weather": room.weather,
+            "team": player["team"],
+            "teamScores": room.team_scores,
             "dayElapsed": time.time() - room.day_started_at,
         }))
         await broadcast(room, {"type": "player_joined", "player": player},
                         exclude=player_id)
+        last_chat_at = 0.0
+        last_event_at = 0.0
 
         while True:
             raw = await ws.receive_text()
@@ -191,7 +285,7 @@ async def ws_endpoint(ws: WebSocket):
             if mtype == "player":
                 state = msg.get("state") or {}
                 delta = {k: state[k] for k in
-                         ("x", "pose", "facing", "carryR", "handLift", "react", "bubble")
+                         ("x", "pose", "facing", "carryR", "handLift", "react", "bubble", "petKind", "petX", "team")
                          if k in state}
                 player.update(delta)
                 # partial state only (no name/avatar re-sent 10x/sec)
@@ -225,9 +319,42 @@ async def ws_endpoint(ws: WebSocket):
                     await broadcast(room, {"type": "entity_del", "id": eid},
                                     exclude=player_id)
             elif mtype == "hit":
+                target = room.players.get(str(msg.get("targetId")))
+                if target and target.get("team") != player.get("team"):
+                    room.team_scores[player["team"]] += 1
+                    await broadcast(room, {"type": "team_scores",
+                                           "teamScores": room.team_scores})
                 await broadcast(room, {"type": "hit",
                                        "targetId": msg.get("targetId"),
                                        "fromId": player_id}, exclude=player_id)
+            elif mtype in ("chat", "emoji"):
+                now = time.time()
+                if now - last_chat_at < 0.8:
+                    continue  # rate limit: ~1 message/sec/player
+                last_chat_at = now
+                if mtype == "chat":
+                    text = str(msg.get("text") or "").strip()[:140]
+                    if not text:
+                        continue
+                else:
+                    text = str(msg.get("text") or "")
+                    if text not in ("❄️", "⛄", "🎯", "😂", "🥶", "👍", "❤️", "🔥"):
+                        continue
+                await broadcast(room, {"type": mtype, "fromId": player_id,
+                                       "name": player["name"], "text": text},
+                                exclude=player_id)
+            elif mtype == "event":
+                now = time.time()
+                if now - last_event_at < 1.0:
+                    continue
+                last_event_at = now
+                kind = str(msg.get("kind") or "")
+                if kind in ("race_start", "race_finish", "target_start",
+                            "igloo_done"):
+                    await broadcast(room, {"type": "event", "kind": kind,
+                                           "fromId": player_id,
+                                           "name": player["name"]},
+                                    exclude=player_id)
             elif mtype == "ping":
                 await ws.send_text(json.dumps({"type": "pong"}))
     except (WebSocketDisconnect, asyncio.TimeoutError):

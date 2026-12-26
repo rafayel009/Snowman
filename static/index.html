@@ -104,6 +104,14 @@
       padding: 2rem;
     }
   }
+  .mini-panel { position: fixed; z-index: 35; }
+  #chatLog { scrollbar-width: thin; }
+  #chatLog div { word-break: break-word; }
+  @media (orientation: landscape) and (max-height: 600px) {
+    #chatPanel { max-height: 78dvh; }
+    #chatLog { max-height: 22dvh !important; }
+    .mini-panel .panel { max-height: 92dvh; overflow-y: auto; }
+  }
   .rotate-phone { display: inline-block; font-size: 4.5rem;
     animation: rotatePhone 1.6s ease-in-out infinite; }
   @keyframes rotatePhone {
@@ -134,11 +142,19 @@
       <button id="btnSound" class="gbtn gbtn-dark px-3 py-2 text-sm">🔊</button>
       <button id="btnHelp" class="gbtn gbtn-dark px-3 py-2 text-sm">?</button>
       <button id="btnFullscreen" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Fullscreen">⛶</button>
+      <button id="btnDecor" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Decorate snowman">🎩</button>
+      <button id="btnPhoto" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Photo">📸</button>
+      <button id="btnMini" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Mini-games">🎮</button>
+      <button id="btnBoard" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Leaderboard">🏆</button>
+      <button id="btnChat" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Chat">💬</button>
+      <button id="btnMusic" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Music">🎵</button>
+      <button id="btnPet" class="gbtn gbtn-dark px-3 py-2 text-sm" title="Pet">🐧</button>
     </div>
     <div class="flex flex-col items-end gap-2">
       <div id="roomChip" class="hud-pill px-4 py-1.5 text-sm hidden"></div>
       <div id="playersChip" class="hud-pill px-4 py-1.5 text-sm hidden max-w-[60vw] truncate"></div>
       <div id="scoreChip" class="hud-pill px-4 py-1.5 text-sm">⭐ 0</div>
+      <div id="eventChip" class="hud-pill px-4 py-1.5 text-sm hidden"></div>
     </div>
   </div>
 </div>
@@ -206,6 +222,59 @@
   </div>
 </div>
 
+
+<!-- Decorate panel -->
+<div id="panelDecor" class="mini-panel inset-x-0 top-16 hidden justify-center px-3 pointer-events-none">
+  <div class="panel p-4 text-white pointer-events-auto max-w-md w-full">
+    <div class="flex items-center justify-between mb-2"><h3 class="text-xl font-bold">🎩 Decorate snowman</h3>
+    <button id="btnDecorClose" class="gbtn gbtn-dark px-3 py-1 text-sm">✕</button></div>
+    <p class="text-sky-200 text-sm mb-3">Changes apply to the snowman nearest you. Build one first if there is none nearby!</p>
+    <div class="grid grid-cols-2 gap-2">
+      <button id="decHat" class="gbtn gbtn-ice py-2.5">🎩 Hat</button>
+      <button id="decScarf" class="gbtn gbtn-red py-2.5">🧣 Scarf</button>
+      <button id="decEyes" class="gbtn gbtn-amber py-2.5">👀 Eyes</button>
+      <button id="decNose" class="gbtn gbtn-green py-2.5">🥕 Nose</button>
+    </div>
+    <button id="btnIgloo" class="gbtn gbtn-dark w-full py-2.5 mt-2">🧊 Add held ball as igloo block</button>
+  </div>
+</div>
+
+<!-- Mini-games panel -->
+<div id="panelMini" class="mini-panel inset-x-0 top-16 hidden justify-center px-3 pointer-events-none">
+  <div class="panel p-4 text-white pointer-events-auto max-w-md w-full">
+    <div class="flex items-center justify-between mb-2"><h3 class="text-xl font-bold">🎮 Mini-games</h3>
+    <button id="btnMiniClose" class="gbtn gbtn-dark px-3 py-1 text-sm">✕</button></div>
+    <div class="grid gap-2">
+      <button id="btnTarget" class="gbtn gbtn-red py-3 text-lg">🎯 Target throw (60s)</button>
+      <button id="btnRace" class="gbtn gbtn-ice py-3 text-lg">⛄ Snowman race</button>
+      <button id="btnTeam" class="gbtn gbtn-amber py-3 text-lg">🔴🔵 Team snow fight: OFF</button>
+    </div>
+    <p class="text-sky-200 text-sm mt-3">Explore too: 🧊 frozen lake on the right (slippery!), ⛰️ snowy hill on the left, 🛖 igloo spot near the middle — carry a ball there and click it, or use the igloo button.</p>
+  </div>
+</div>
+
+<!-- Leaderboard panel -->
+<div id="panelBoard" class="mini-panel inset-x-0 top-16 hidden justify-center px-3 pointer-events-none">
+  <div class="panel p-4 text-white pointer-events-auto max-w-md w-full">
+    <div class="flex items-center justify-between mb-2"><h3 class="text-xl font-bold">🏆 Today</h3>
+    <button id="btnBoardClose" class="gbtn gbtn-dark px-3 py-1 text-sm">✕</button></div>
+    <div id="dailyBox" class="text-sky-100 text-sm mb-3"></div>
+    <div id="boardList" class="text-[15px] space-y-1">Loading…</div>
+  </div>
+</div>
+
+<!-- Chat panel -->
+<div id="chatPanel" class="mini-panel left-3 bottom-24 hidden w-[min(320px,86vw)]">
+  <div class="panel p-3 text-white">
+    <div id="chatLog" class="text-sm space-y-1 overflow-y-auto mb-2" style="max-height:180px"></div>
+    <div class="flex gap-1 mb-2" id="emojiRow"></div>
+    <div class="flex gap-2">
+      <input id="chatInput" class="gin flex-1 px-3 py-2 min-w-0" maxlength="140" placeholder="Say something…">
+      <button id="chatSend" class="gbtn gbtn-green px-4 py-2">Send</button>
+    </div>
+  </div>
+</div>
+
 <!-- Help -->
 <div id="menuHelp" class="fixed inset-0 z-40 hidden items-center justify-center p-4">
   <div class="panel max-w-md w-full p-6 text-white">
@@ -213,11 +282,14 @@
     <ul class="space-y-2 text-sky-100 text-[15px] leading-snug">
       <li>🖱️ Cursor / touch moves your character and aims.</li>
       <li>❄️ Press into the <b>ground snow</b> and drag to roll a ball — it grows by collecting snow and leaves a trench. Clicking the sky just pans the camera.</li>
-      <li>🖐️ <b>Cursor controls:</b> picking up a ball makes your character <b>stop — no walking while holding a ball</b>. Raise your cursor and your hand rises with it (only a little above your head). <b>Near a snowman/base ball, just click it to stack</b> — no button needed, your hand stretches up to the snowman's top. <b>Far away, hold, aim with the black dotted line, and release to throw.</b></li>
-      <li>🎯 <b>Throw / Stack buttons</b> still work too: aim with the dotted arc and press <b>Throw!</b>, or near a snowman press <b>Stack it!</b> (clicking the snowman works too) 2 balls = earmuff snowman, 3 = top-hat snowman!</li>
+      <li>🖐️ <b>Cursor controls:</b> you <b>can walk while holding a ball</b>. Raise your cursor and your hand rises with it (only a little above your head). <b>Click and hold</b> and the <b>black dotted throw line</b> appears — aim and release to throw (no line before you click). <b>Near a snowman/base ball, just click it to stack</b> — no button needed, your hand stretches up to the snowman's top.</li>
+      <li>🎯 <b>Throw / Stack buttons</b> still work too: press <b>Throw!</b> to throw toward your cursor, or near a snowman press <b>Stack it!</b> (clicking the snowman works too) 2 balls = earmuff snowman, 3 = top-hat snowman!</li>
       <li>🧹 Snow piles up on snowmen — brush it off with your cursor or they collapse into a snow pile.</li>
       <li>🌦️ Weather and day/night change on their own. Watch the snow sparkle!</li>
-      <li>⌨️ Space = action, T = throw mode, B = stack mode, X = drop.</li>
+      <li>⌨️ <b>A/D or ←/→</b> walk, <b>W/S or ↑/↓</b> raise/lower your hand while holding a ball (walking with a ball works too). Space = action, T = throw mode, B = stack mode, X = drop.</li>
+      <li>🎩 <b>Decorate</b> the nearest snowman (hat/scarf/eyes/nose), 📸 take a photo, 🎮 mini-games: target throw, snowman race, team fight.</li>
+      <li>🧊 Frozen lake (right) is slippery, ⛰️ hill (left) rolls balls downhill, 🛖 build an igloo in the middle. 🐧 your pet follows and fetches balls.</li>
+      <li>💬 Chat + emoji in multiplayer, 🏆 daily challenge &amp; leaderboard, 🎵 cozy music toggle.</li>
       <li>📱 <b>Phone:</b> tap ⛶ for fullscreen landscape. Buttons sit on both sides for your thumbs — left = Throw/Stack mode, right = action / pick up / drop. Click/touch controls still work in the middle.</li>
     </ul>
     <button id="btnHelpClose" class="gbtn gbtn-green w-full py-3 mt-5 text-lg">Got it!</button>
