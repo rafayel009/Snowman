@@ -302,8 +302,10 @@ function toast(msg) {
 
 /* ---------- networking ---------- */
 let ws = null, myId = 'me', roomKind = null;
-function wsUrl() {
-  return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+function wsUrl(joinMsg) {
+  const q = new URLSearchParams({ mode: (joinMsg && joinMsg.mode) || 'strangers',
+    code: (joinMsg && joinMsg.code) || '' });
+  return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws?' + q;
 }
 function netSend(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 function syncEntity(e, kind) {
@@ -316,7 +318,7 @@ function syncDelete(id) {
 }
 function connectMulti(joinMsg) {
   return new Promise((resolve, reject) => {
-    ws = new WebSocket(wsUrl());
+    ws = new WebSocket(wsUrl(joinMsg));
     let settled = false;
     ws.onopen = () => ws.send(JSON.stringify({ type: 'join', ...joinMsg,
       name: player.name, avatar: player.avatar, x: player.x }));
