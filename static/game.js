@@ -1249,8 +1249,12 @@ function updatePlayer(dt) {
   if (!pointer.panning && state.mode !== 'menu') {
     const viewCx = state.camX + W / 2;
     const want = clamp(player.x - W / 2, 0, Math.max(0, WORLD_W - W));
-    if (Math.abs(player.x - viewCx) > W * 0.32)
-      state.camX = lerp(state.camX, want, Math.min(1, dt * 2.2));
+    // glide just enough to keep the player in the middle zone (no start/stop jerk)
+    const off = player.x - viewCx, zone = W * 0.24;
+    if (Math.abs(off) > zone) {
+      const goal = clamp(state.camX + off - Math.sign(off) * zone, 0, Math.max(0, WORLD_W - W));
+      state.camX = lerp(state.camX, goal, 1 - Math.exp(-dt * 6));
+    }
   }
 }
 
@@ -1828,24 +1832,23 @@ function drawGlow(kind, x, y, rx, ry, alpha) {
   ctx.globalAlpha = 1;
 }
 const layerCache = {};
-function drawCachedLayer(name, par, margin, drawFn) {
+function drawCachedLayer(name, par, unused, drawFn) {
+  // One layer wide enough for the whole valley: walking never rebuilds it.
   const S = DPR * VIEW;
+  const mid = Math.max(0, WORLD_W - W) / 2, margin = Math.ceil(mid * par) + 8;
   const key = [Math.round(W), Math.round(H), phaseName() === 'night' ? 1 : 0,
                Math.round(S * 100)].join('|');
   let L = layerCache[name];
-  let dx = L ? -(state.camX - L.cam) * par : 0;
-  if (!L || L.key !== key || sceneryDirty || Math.abs(dx) > margin * 0.75) {
-    const w = W + margin * 2;
-    const c = document.createElement('canvas');
-    c.width = Math.round(w * S); c.height = Math.round(H * S);
+  if (!L || L.key !== key || sceneryDirty) {
+    const c = L ? L.canvas : document.createElement('canvas');
+    c.width = Math.round((W + margin * 2) * S); c.height = Math.round(H * S);
     const g = c.getContext('2d');
     g.setTransform(S, 0, 0, S, margin * S, 0);
-    const saved = ctx; ctx = g;
-    try { drawFn(margin); } finally { ctx = saved; }
-    L = layerCache[name] = { canvas: c, cam: state.camX, key };
-    dx = 0;
+    const saved = ctx, cam = state.camX; ctx = g; state.camX = mid;
+    try { drawFn(margin); } finally { ctx = saved; state.camX = cam; }
+    L = layerCache[name] = { canvas: c, key };
   }
-  ctx.drawImage(L.canvas, -margin + dx, 0, W + margin * 2, H);
+  ctx.drawImage(L.canvas, -margin - (state.camX - mid) * par, 0, W + margin * 2, H);
 }
 const bumpCache = new Map();
 function bumpsFor(seed) {
@@ -2041,6 +2044,7 @@ function drawSky() {
   ctx.fill();
 }
 function drawMountainsRaw(margin) {
+  drawMapFar(margin);
   drawFarRangeRaw(margin);   // baked into the same layer: no extra blit
   const par = state.camX * 0.25, base = groundBaseY() + 26;
   const night = phaseName() === 'night';
@@ -2119,7 +2123,7 @@ function drawForestRaw(margin) {
     }
   }
 }
-function drawForest() { drawCachedLayer('forest', 0.55, 300, drawForestRaw); }
+function drawForest() { drawCachedLayer('forest', 0.55, 300, m => { drawForestRaw(m); drawMapProps(m); }); }
 
 function drawCabinStatic(x, gy, night) {
   const bw = 300, bh = 168, bx = x - bw / 2, by = gy - bh;
@@ -2861,6 +2865,7 @@ function drawPile(p) {
 
 function render() {
   drawSky();
+  drawMapSky();
   drawSkyExtras();
   drawMountains();
   drawForest();
@@ -3388,3 +3393,77 @@ function drawNearSnow() {   // big soft flakes close to the camera
     drawGlow('cool', x, y, r, r, 0.7);
   }
 }
+
+/* ---------- maps: looks only; art is baked into the cached layers ---------- */
+const MAPS = [
+  { name: 'Classic Valley', sky: null },
+  { name: 'Aurora Night',   sky: ['rgba(6,12,44,.92)', 'rgba(30,90,110,.6)'] },
+  { name: 'Sunset Village', sky: ['rgba(92,60,140,.75)', 'rgba(255,150,100,.7)'] },
+  { name: 'Candy Land',     sky: ['rgba(255,160,215,.65)', 'rgba(255,230,190,.55)'] },
+];
+let mapIndex = 0;
+try { mapIndex = (Number(localStorage.getItem('snowman_map')) || 0) % MAPS.length; } catch (e) {}
+
+function drawMapSky() {
+  const sky = MAPS[mapIndex].sky;
+  if (!sky) return;
+  const g = ctx.createLinearGradient(0, 0, 0, H * 0.75);
+  g.addColorStop(0, sky[0]); g.addColorStop(1, sky[1]);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+function drawMapFar(margin) {          // sits behind the mountains
+  if (mapIndex !== 1) return;          // aurora ribbons
+  ctx.lineCap = 'round';
+  [['rgba(80,255,170,', 0.16, 0], ['rgba(120,200,255,', 0.24, 2], ['rgba(190,120,255,', 0.31, 4]]
+  .forEach(([c, y, p]) => {
+    for (const [width, a] of [[46, 0.10], [22, 0.16], [6, 0.45]]) {
+      ctx.strokeStyle = c + a + ')'; ctx.lineWidth = width; ctx.beginPath();
+      for (let x = -margin; x <= W + margin; x += 24)
+        ctx.lineTo(x, H * y + Math.sin(x * 0.008 + p) * 28 + Math.sin(x * 0.021 + p) * 10);
+      ctx.stroke();
+    }
+  });
+}
+function drawMapProps(margin) {        // sits in front of the forest
+  const base = groundBaseY() + 30;
+  if (mapIndex === 2) {                // little houses with lit windows
+    const cols = ['#a9473f', '#3f6e8c', '#6d5a8e', '#4f7a52'];
+    for (let x = -margin + 60, i = 0; x < W + margin; x += 260, i++) {
+      const h = 52 + (i % 3) * 12;
+      ctx.fillStyle = cols[i % 4]; ctx.fillRect(x, base - h, 78, h);
+      ctx.fillStyle = '#f4f8ff'; ctx.beginPath();
+      ctx.moveTo(x - 10, base - h); ctx.lineTo(x + 39, base - h - 36); ctx.lineTo(x + 88, base - h); ctx.fill();
+      ctx.fillStyle = '#ffd879';
+      ctx.fillRect(x + 12, base - h + 14, 16, 16); ctx.fillRect(x + 50, base - h + 14, 16, 16);
+    }
+  } else if (mapIndex === 3) {         // candy canes and lollipops
+    for (let x = -margin + 40, i = 0; x < W + margin; x += 150, i++) {
+      const h = 80 + (i % 3) * 22;
+      ctx.lineCap = 'round'; ctx.lineWidth = 11;
+      ctx.strokeStyle = '#fff'; ctx.beginPath(); ctx.moveTo(x, base); ctx.lineTo(x, base - h);
+      if (i % 2) ctx.arc(x + 16, base - h, 16, Math.PI, 0);
+      ctx.stroke();
+      if (i % 2) {
+        ctx.strokeStyle = '#e8435a'; ctx.setLineDash([9, 13]); ctx.stroke(); ctx.setLineDash([]);
+      } else {
+        for (const [r, c] of [[27, '#ff6fa8'], [19, '#fff'], [11, '#8fd8ff']]) {
+          ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x, base - h, r, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+    }
+  }
+}
+(function mapButton() {
+  const home = document.getElementById('btnFullscreenHome');
+  if (!home) return;
+  const b = document.createElement('button');
+  b.className = 'gbtn gbtn-dark w-full py-3 text-lg mt-3';
+  const label = () => { b.textContent = '🗺️ Map: ' + MAPS[mapIndex].name; };
+  b.onclick = () => {
+    mapIndex = (mapIndex + 1) % MAPS.length;
+    try { localStorage.setItem('snowman_map', mapIndex); } catch (e) {}
+    for (const k of Object.keys(layerCache)) delete layerCache[k];
+    label();
+  };
+  label(); home.before(b);
+})();
