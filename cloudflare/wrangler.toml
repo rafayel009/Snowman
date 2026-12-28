@@ -6,7 +6,7 @@ workers_dev = true
 [assets]
 directory = "./public"
 binding = "ASSETS"
-run_worker_first = ["/ws", "/health", "/leaderboard", "/daily", "/score"]
+run_worker_first = ["/og-preview.png", "/ws", "/health", "/leaderboard", "/daily", "/score"]
 
 [[durable_objects.bindings]]
 name = "ROOM"

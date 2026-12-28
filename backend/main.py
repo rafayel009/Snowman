@@ -53,6 +53,7 @@ class Room:
         self.dirty_entities: dict[str, dict] = {}
         self.deleted_entities: set[str] = set()
         self.send_tasks: dict[str, asyncio.Task] = {}
+        self.queues: dict[str, asyncio.Queue] = {}
 
     def public_players(self):
         return list(self.players.values())
@@ -122,23 +123,40 @@ def get_or_create_strangers_valley() -> Room:
 
 
 def _send_nowait(room: Room, pid: str, payload: str):
-    """Fire-and-forget send with backpressure: if the previous send to
-    this client is still in flight (slow client), drop this update —
-    the next tick carries fresher state anyway (latest-wins). A slow
-    client can never block the room or other players."""
+    """Queue per client: messages stay in order and are never skipped.
+    A client that falls 200 messages behind is closed and reconnects."""
     ws = room.sockets.get(pid)
     if ws is None:
         return
-    prev = room.send_tasks.get(pid)
-    if prev is not None and not prev.done():
-        return  # coalesce: skip, fresher snapshot coming next tick
-    async def _do():
-        try:
-            await asyncio.wait_for(ws.send_text(payload), timeout=2.0)
-        except Exception:
-            room.sockets.pop(pid, None)
-            room.players.pop(pid, None)
-    room.send_tasks[pid] = asyncio.create_task(_do())
+    q = room.queues.get(pid)
+    if q is None:
+        q = room.queues[pid] = asyncio.Queue(maxsize=200)
+
+        async def _writer():
+            try:
+                while True:
+                    await asyncio.wait_for(ws.send_text(await q.get()), timeout=5.0)
+            except Exception:
+                await _close(ws)
+        room.send_tasks[pid] = asyncio.create_task(_writer())
+    try:
+        q.put_nowait(payload)
+    except asyncio.QueueFull:
+        room.sockets.pop(pid, None)
+        asyncio.create_task(_close(ws))
+
+
+async def _close(ws: WebSocket):
+    try:
+        await ws.close()
+    except Exception:
+        pass
+
+
+async def _drop_if_empty(room: Room):
+    await asyncio.sleep(60)  # grace period so a lone player can reconnect
+    if not room.players:
+        rooms.pop(room.code, None)
 
 
 async def broadcast(room: Room, message: dict, exclude: str | None = None):
@@ -337,7 +355,7 @@ async def ws_endpoint(ws: WebSocket):
         last_chat_at = 0.0
         last_event_at = 0.0
         last_player_at = 0.0
-        last_entity_at = 0.0
+        entity_window, entity_count, last_hit_at = 0.0, 0, 0.0
 
         while True:
             raw = await ws.receive_text()
@@ -356,15 +374,19 @@ async def ws_endpoint(ws: WebSocket):
                 delta = {k: state[k] for k in
                          ("x", "pose", "facing", "carryR", "handLift", "react", "bubble", "petKind", "petX", "team")
                          if k in state}
+                if delta.get("team", "red") not in ("red", "blue"):
+                    del delta["team"]
                 player.update(delta)
                 # merge into tick buffer (partial state, latest wins)
                 buf = room.dirty_players.setdefault(player_id, {"id": player_id})
                 buf.update(delta)
             elif mtype in ("entity", "entities"):
                 now = time.time()
-                if now - last_entity_at < 0.04:
+                if now - entity_window >= 1:
+                    entity_window, entity_count = now, 0
+                entity_count += 1
+                if entity_count > 90:  # allows bursts, stops floods
                     continue
-                last_entity_at = now
                 incoming = ([msg.get("entity")] if mtype == "entity"
                             else (msg.get("entities") or [])[:40])
                 for entity in incoming:
@@ -374,7 +396,12 @@ async def ws_endpoint(ws: WebSocket):
                     if eid:
                         entity["owner"] = player_id
                         if len(room.entities) >= 400 and eid not in room.entities:
-                            continue  # entity cap per room
+                            old = next((k for k, v in room.entities.items()
+                                        if v.get("kind") == "pile"), None)
+                            if old is None:
+                                continue  # entity cap per room
+                            del room.entities[old]
+                            room.deleted_entities.add(old)
                         room.entities[eid] = entity
                         room.dirty_entities[eid] = entity
                         room.deleted_entities.discard(eid)
@@ -385,6 +412,9 @@ async def ws_endpoint(ws: WebSocket):
                     room.dirty_entities.pop(eid, None)
                     room.deleted_entities.add(eid)
             elif mtype == "hit":
+                if time.time() - last_hit_at < 0.5 or msg.get("targetId") == player_id:
+                    continue
+                last_hit_at = time.time()
                 target = room.players.get(str(msg.get("targetId")))
                 if target and target.get("team") != player.get("team"):
                     room.team_scores[player["team"]] += 1
@@ -432,7 +462,11 @@ async def ws_endpoint(ws: WebSocket):
             await broadcast(room, {"type": "player_left", "playerId": player_id})
             # Clean up empty rooms (keep strangers valleys for reuse).
             if not room.players and room.kind in ("room", "bot"):
-                rooms.pop(room.code, None)
+                asyncio.create_task(_drop_if_empty(room))
+            task = room.send_tasks.pop(player_id, None)
+            if task:
+                task.cancel()
+            room.queues.pop(player_id, None)
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")

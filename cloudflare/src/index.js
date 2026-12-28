@@ -1,5 +1,6 @@
 // Snowball Valley — Cloudflare Worker + Durable Objects backend.
 // Mirrors the Python/FastAPI protocol exactly so the game client is unchanged.
+import { OG_B64 } from "./og_image.js";
 const WEATHERS = ["clear", "calm", "flurries", "steady", "overcast", "blizzard"];
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ123456789";
 const BOT_LOBBY_CODE = "0000";
@@ -32,6 +33,10 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (path === "/og-preview.png") {
+      const bin = Uint8Array.from(atob(OG_B64), c => c.charCodeAt(0));
+      return new Response(bin, { headers: { "content-type": "image/png", "cache-control": "public, max-age=86400" } });
+    }
     if (path === "/health") return json({ ok: true, host: "cloudflare" });
     if (path === "/daily") return json(dailyChallenge());
     if (path === "/leaderboard" || path === "/score") {
@@ -79,14 +84,23 @@ export default {
 /* ---------------- Lobby: strangers matchmaking ---------------- */
 export class Lobby {
   constructor(state) { this.state = state; }
-  async fetch() {
-    let valleys = (await this.state.storage.get("valleys")) || [];
+  async fetch(request) {
+    const url = new URL(request.url);
+    let valleys = (await this.state.storage.get("valleys2")) || [];
     const now = Date.now();
-    valleys = valleys.filter(v => now - v.updated < 10 * 60 * 1000);
+    if (url.pathname === "/count") {   // a room reports its real player count
+      const id = url.searchParams.get("valley"), n = Number(url.searchParams.get("n"));
+      let r = valleys.find(v => v.id === id);
+      if (!r) valleys.push(r = { id });
+      r.count = n; r.updated = now;
+      await this.state.storage.put("valleys2", valleys);
+      return json({ ok: true });
+    }
+    valleys = valleys.filter(v => v.count > 0 || now - v.updated < 10 * 60 * 1000);
     let v = valleys.find(v => v.count < MAX_STRANGERS);
     if (!v) { v = { id: uid(), count: 0, updated: now }; valleys.push(v); }
     v.count++; v.updated = now;
-    await this.state.storage.put("valleys", valleys);
+    await this.state.storage.put("valleys2", valleys);
     return json({ valley: v.id });
   }
 }
@@ -147,6 +161,19 @@ export class Room {
       if (ents) for (const e of ents) this.entities.set(e.id, e);
     });
   }
+  report() {
+    if (this.kind !== "strangers" || !this.valley) return;
+    const lobby = this.env.LOBBY.get(this.env.LOBBY.idFromName("lobby"));
+    lobby.fetch(`https://lobby/count?valley=${this.valley}&n=${this.players.size}`).catch(() => {});
+  }
+  saveSoon() {   // at most one storage write per 5s
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => this.save(), 5000);
+  }
+  save() {
+    clearTimeout(this.saveTimer); this.saveTimer = null;
+    this.state.storage.put("entities", [...this.entities.values()]);
+  }
   broadcast(msg, exclude = null) {
     const payload = JSON.stringify(msg);
     for (const [pid, ws] of this.sockets) {
@@ -165,7 +192,7 @@ export class Room {
         deleted: [...this.deleted] };
       this.dirtyPlayers.clear(); this.dirtyEntities.clear(); this.deleted.clear();
       this.broadcast(msg);
-      this.state.storage.put("entities", [...this.entities.values()]);
+      if (msg.entities.length || msg.deleted.length) this.saveSoon();
     }, 83); // ~12 Hz coalesced tick, same as the Python backend
   }
   async alarm() {
@@ -183,6 +210,7 @@ export class Room {
     const code = request.headers.get("x-room-code") || null;
     const create = request.headers.get("x-room-create") === "1";
     const botLobby = request.headers.get("x-bot-lobby") === "1";
+    if (kind === "strangers") this.valley = (request.headers.get("x-room-name") || "").split(":")[1];
     if (create && !this.created) {
       this.created = true; this.kind = kind; this.code = code;
       await this.state.storage.put("room", { kind, code });
@@ -193,7 +221,7 @@ export class Room {
     server.accept();
     const playerId = uid();
     let joined = false, player = null;
-    let lastChat = 0, lastEvent = 0, lastPlayer = 0, lastEntity = 0;
+    let lastChat = 0, lastEvent = 0, lastPlayer = 0, entityWindow = 0, entityCount = 0, lastHit = 0;
     const joinTimer = setTimeout(() => { if (!joined) try { server.close(); } catch {} }, 30000);
 
     server.addEventListener("message", async ev => {
@@ -222,6 +250,7 @@ export class Room {
         };
         this.players.set(playerId, player);
         this.sockets.set(playerId, server);
+        this.report();
         server.send(JSON.stringify({
           type: "joined", playerId, roomKind: this.kind,
           roomCode: this.kind === "room" ? this.code : null,
@@ -245,6 +274,7 @@ export class Room {
           const delta = {};
           for (const k of ["x", "pose", "facing", "carryR", "handLift", "react", "bubble", "petKind", "petX", "team"])
             if (k in st) delta[k] = st[k];
+          if ("team" in delta && delta.team !== "red" && delta.team !== "blue") delete delta.team;
           Object.assign(player, delta);
           const buf = this.dirtyPlayers.get(playerId) || { id: playerId };
           Object.assign(buf, delta);
@@ -253,13 +283,17 @@ export class Room {
           break;
         }
         case "entity": case "entities": {
-          if (now - lastEntity < 40) return;
-          lastEntity = now;
+          if (now - entityWindow >= 1000) { entityWindow = now; entityCount = 0; }
+          if (++entityCount > 90) return;
           const incoming = msg.type === "entity" ? [msg.entity] : (msg.entities || []).slice(0, 40);
           for (const e of incoming) {
             if (!e || typeof e !== "object" || !e.id) continue;
             e.owner = playerId;
-            if (this.entities.size >= 400 && !this.entities.has(e.id)) continue;
+            if (this.entities.size >= 400 && !this.entities.has(e.id)) {
+              const old = [...this.entities.values()].find(v => v.kind === "pile");
+              if (!old) continue;
+              this.entities.delete(old.id); this.deleted.add(old.id);
+            }
             this.entities.set(e.id, e);
             this.dirtyEntities.set(e.id, e);
             this.deleted.delete(e.id);
@@ -276,6 +310,8 @@ export class Room {
           break;
         }
         case "hit": {
+          if (now - lastHit < 500 || msg.targetId === playerId) return;
+          lastHit = now;
           const target = this.players.get(String(msg.targetId));
           if (target && target.team !== player.team) {
             this.teamScores[player.team]++;
@@ -316,6 +352,8 @@ export class Room {
         this.sockets.delete(playerId);
         if (this.players.delete(playerId))
           this.broadcast({ type: "player_left", playerId });
+        this.report();
+        if (!this.players.size) this.save();
       }
     };
     server.addEventListener("close", cleanup);

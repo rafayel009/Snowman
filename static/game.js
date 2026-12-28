@@ -318,8 +318,8 @@ function syncDelete(id) {
 }
 function connectMulti(joinMsg) {
   return new Promise((resolve, reject) => {
-    ws = new WebSocket(wsUrl(joinMsg));
-    let settled = false;
+    const sock = ws = new WebSocket(wsUrl(joinMsg));
+    let settled = false, joined = false;
     ws.onopen = () => ws.send(JSON.stringify({ type: 'join', ...joinMsg,
       name: player.name, avatar: player.avatar, x: player.x }));
     ws.onmessage = ev => {
@@ -337,7 +337,10 @@ function connectMulti(joinMsg) {
         balls = []; snowmen = []; piles = [];
         for (const e of m.entities) applyRemoteEntity(e);
         updateRoomChip(m.roomCode);
-        settled = true; resolve(m);
+        settled = true; joined = true;
+        // remember how to get back into the same valley after a drop
+        rejoinMsg = m.roomKind === 'room' ? { mode: 'room_join', code: m.roomCode } : joinMsg;
+        resolve(m);
       } else if (m.type === 'error') {
         if (!settled) { settled = true; reject(new Error(m.message)); }
         else toast('⚠️ ' + m.message);
@@ -401,8 +404,20 @@ function connectMulti(joinMsg) {
       }
     };
     ws.onerror = () => { if (!settled) { settled = true; reject(new Error('Connection failed')); } };
-    ws.onclose = () => { if (state.mode === 'multi') toast('🔌 Disconnected'); };
+    ws.onclose = () => { if (joined && sock === ws && state.mode === 'multi') reconnect(1); };
   });
+}
+let rejoinMsg = null;
+function reconnect(n) {
+  if (state.mode !== 'multi') return;
+  if (n > 5) { toast('🔌 Disconnected — go to the menu and join again'); return; }
+  toast('🔌 Reconnecting…');
+  const old = ws;
+  setTimeout(() => {
+    if (state.mode !== 'multi' || ws !== old) return;   // player left meanwhile
+    player.carry = null; player.rolling = null; player.action = null; lastPlayerMsg = '';
+    connectMulti(rejoinMsg).then(() => toast('✅ Reconnected')).catch(() => reconnect(n + 1));
+  }, n * 1500);
 }
 function applyRemoteEntity(e, idx) {
   const find = (arr, kind) => idx ? idx[kind].get(e.id) : arr.find(x => x.id === e.id);
@@ -410,7 +425,9 @@ function applyRemoteEntity(e, idx) {
     const b = find(balls, 'ball');
     // Server snapshot echoes my own ball back stale — overwriting with it
     // made thrown balls jump back toward me. My balls are locally owned.
-    if (b && b.owner === 'me') return;
+    // ignore echoes of my own updates, but accept another player taking my ball
+    if (b && b.owner === 'me' && (!e.owner || e.owner === myId || player.carry === b)) return;
+    if (b && player.rolling === b) player.rolling = null;
     if (b) Object.assign(b, e);
     else { const nb = { squash: 0, restT: 0, ...e }; balls.push(nb);
            if (idx) idx.ball.set(e.id, nb); }
@@ -559,7 +576,7 @@ function breakSnowman(s, cause) {
     }
   }
   const totalR = s.layers.reduce((a, l) => a + l.r, 0);
-  const pile = { id: uid(), x: s.x, w: totalR * 2.6, h: totalR * 0.85,
+  const pile = { id: 'p' + s.id, x: s.x, w: totalR * 2.6, h: totalR * 0.85,
                  seed: s.seed, age: 0,
                  accessory: s.layers.length >= 3 ? 'tophat' : 'earmuff' };
   piles.push(pile); syncEntity(pileState(pile), 'pile');
@@ -1095,6 +1112,7 @@ function update(dt) {
     const c = colAt(p.x);
     snowDepth[c] = Math.min(48, snowDepth[c] + dt * 0.25);
   }
+  for (const p of piles) if (p.h <= 3) syncDelete(p.id);
   piles = piles.filter(p => p.h > 3);
   // chunks: in-place compaction (no per-frame array allocation), capped
   if (chunks.length > QUALITY.chunkCap)
@@ -1287,10 +1305,13 @@ function crumbleBall(b) {
   for (let i = 0; i < 14; i++) chunks.push({ x: b.x, y: b.y,
     vx: b.vx * 0.3 + rand(-150, 150), vy: rand(-300, -40), r: rand(2.5, 7),
     seed: (Math.random() * 1e9) | 0, life: rand(0.6, 1.2) });
-  const pile = { id: uid(), x: b.x, w: b.r * 2.4, h: b.r * 0.7,
+  const pile = { id: 'p' + b.id, x: b.x, w: b.r * 2.4, h: b.r * 0.7,
                  seed: b.seed, age: 40, accessory: null };
-  piles.push(pile); syncEntity(pileState(pile), 'pile');
-  removeBall(b); sfx.splat();
+  piles.push(pile);
+  // only the ball's owner tells the server; other screens just show the splat
+  if (b.owner === 'me' || String(b.owner).startsWith('bot')) { syncEntity(pileState(pile), 'pile'); removeBall(b); }
+  else balls = balls.filter(x => x.id !== b.id);
+  sfx.splat();
 }
 function checkBallHits(b) {
   if (Math.hypot(b.vx, b.vy) < 190) return;
@@ -2020,6 +2041,7 @@ function drawSky() {
   ctx.fill();
 }
 function drawMountainsRaw(margin) {
+  drawFarRangeRaw(margin);   // baked into the same layer: no extra blit
   const par = state.camX * 0.25, base = groundBaseY() + 26;
   const night = phaseName() === 'night';
   for (const [off, col, hgt] of [[0, night ? '#22335c' : '#8fb4d9', 300],
@@ -2839,9 +2861,11 @@ function drawPile(p) {
 
 function render() {
   drawSky();
+  drawSkyExtras();
   drawMountains();
   drawForest();
   drawGround();
+  drawSnowDetail();
   drawAreas();
   drawFence();
   drawCabin(640);
@@ -2977,6 +3001,7 @@ function render() {
     ctx.fillStyle = render.fogGrad; ctx.fillRect(0, 0, W, H);
     ctx.globalAlpha = 1;
   }
+  drawNearSnow();
   // gentle vignette for eye comfort (cached gradient)
   const vKey = Math.round(W) + 'x' + Math.round(H);
   if (render.vigKey !== vKey) {
@@ -3315,3 +3340,51 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+
+/* ---------- graphics upgrade: a few cheap layers ----------
+   Static art is cached; moving extras reuse glow sprites and switch off
+   at the lowest quality level. */
+function drawFarRangeRaw(margin) {
+  const night = phaseName() === 'night';
+  [[0.50, 46, 0.0042, night ? 'rgba(120,145,205,.30)' : 'rgba(150,180,220,.40)'],
+   [0.57, 34, 0.0071, night ? 'rgba(90,115,175,.34)' : 'rgba(125,158,205,.40)']]
+  .forEach(([base, amp, f, col], k) => {
+    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(-margin, H);
+    for (let x = -margin; x <= W + margin; x += 12)
+      ctx.lineTo(x, H * base - amp * (Math.abs(Math.sin(x * f + k * 2)) + 0.45 * Math.sin(x * f * 2.7 + k)));
+    ctx.lineTo(W + margin, H); ctx.fill();
+  });
+}
+function drawSkyExtras() {
+  const night = phaseName() === 'night', clear = weatherMix().direct;
+  const t = state.time % 11;                       // shooting star
+  if (night && clear > 0.3 && t < 0.8) {
+    const x = W * 0.75 - t * 320, y = H * 0.08 + t * 150;
+    ctx.strokeStyle = `rgba(255,255,255,${0.8 - t})`; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 52, y - 24); ctx.stroke();
+  }
+}
+function drawSnowDetail() {
+  const night = phaseName() === 'night';
+  const line = (dy, width, col) => {
+    ctx.strokeStyle = col; ctx.lineWidth = width; ctx.beginPath();
+    for (let sx = -16; sx <= W + 16; sx += 16) {
+      const wx = sx + state.camX, y = groundY(wx) + dy + (dy > 5 ? Math.sin(wx * 0.011 + dy) * 7 : 0);
+      sx === -16 ? ctx.moveTo(sx, y) : ctx.lineTo(sx, y);
+    }
+    ctx.stroke();
+  };
+  line(1.5, 3, night ? 'rgba(225,236,255,.85)' : 'rgba(255,255,255,.95)');  // lit rim
+  if (QUALITY.level > 0) return;
+  line(34, 5, 'rgba(120,155,205,.11)');                                     // drifts
+}
+function drawNearSnow() {   // big soft flakes close to the camera
+  if (QUALITY.level > 1) return;
+  const n = QUALITY.level ? 4 : 8;
+  for (let i = 0; i < n; i++) {
+    const r = 4 + (i % 4) * 2;
+    const x = ((i * 197 + state.time * (12 + i % 5 * 5) - state.camX * 1.3) % (W + 40) + W + 40) % (W + 40) - 20;
+    const y = (i * 131 + state.time * (30 + r * 4)) % (H + 40) - 20;
+    drawGlow('cool', x, y, r, r, 0.7);
+  }
+}
